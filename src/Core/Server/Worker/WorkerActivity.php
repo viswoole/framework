@@ -120,7 +120,12 @@ final class WorkerActivity
    */
   public static function leave(bool $isTask, string $token): void
   {
-    self::$workers?->decr((string)getmypid(), $isTask ? 'tasks' : 'requests');
+    // Table的decr对缺失键会自动建出pid=0的负值幽灵行，监督进程可能对pid 0发信号
+    // （进程组语义），必须确认行仍在才递减。
+    $key = (string)getmypid();
+    if (self::$workers?->exists($key)) {
+      self::$workers->decr($key, $isTask ? 'tasks' : 'requests');
+    }
     if (isset(self::$deadlines[$token])) {
       unset(self::$deadlines[$token]);
       self::publishDeadline();
@@ -192,6 +197,10 @@ final class WorkerActivity
    */
   private static function publishDeadline(): void
   {
-    self::$workers?->set((string)getmypid(), ['deadline' => self::$deadlines === [] ? 0 : min(self::$deadlines)]);
+    // 同leave()：对缺失行的set同样会建幽灵行，确认行仍在才发布期限。
+    $key = (string)getmypid();
+    if (self::$workers?->exists($key)) {
+      self::$workers->set($key, ['deadline' => self::$deadlines === [] ? 0 : min(self::$deadlines)]);
+    }
   }
 }
