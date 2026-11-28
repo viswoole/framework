@@ -1,4 +1,7 @@
 <?php
+
+/* 职责：汇总跨进程停机状态与在途计数；不负责业务重试或进程调度。 */
+
 /*
  *  +----------------------------------------------------------------------
  *  | Viswoole [基于swoole开发的高性能快速开发框架]
@@ -22,6 +25,7 @@ use Swoole\Server;
 use Throwable;
 use Viswoole\Core\Exception\ServerException;
 use WeakMap;
+use Viswoole\Core\Server\Worker\WorkerActivity;
 
 /**
  * 为在途回调和用户进程保存共享停机状态，汇总退出结果
@@ -50,21 +54,22 @@ final class ShutdownRuntime
    */
   private static ?WeakMap $userProcesses = null;
   /**
-   * @var int|null 停机开始时 Swoole 登记的用户进程数量
+   * @var Atomic|null 停机开始时的用户进程数量，跨进程共享；2147483647 表示尚未确认
    */
-  private static ?int $expectedUserProcesses = null;
+  private static ?Atomic $expectedUserProcesses = null;
 
   /**
    * @return void 必须在 Swoole fork 前初始化，供 master 和 Task Worker 共享
    */
   public static function prepare(): void
   {
+    WorkerActivity::reset();
     self::$activeTasks = new Atomic(0);
     self::$activeRequests = new Atomic(0);
     self::$isStopping = new Atomic(0);
     self::$runId = bin2hex(random_bytes(16));
     self::$userProcesses = new WeakMap();
-    self::$expectedUserProcesses = null;
+    self::$expectedUserProcesses = new Atomic(2147483647);
   }
 
   /**
@@ -131,12 +136,48 @@ final class ShutdownRuntime
    */
   private static function runCallback(?Atomic $counter, Closure $handler, array $arguments): mixed
   {
-    $counter?->add();
+    $isTask = $counter === self::$activeTasks;
+    $token = WorkerActivity::enter($isTask);
+    if ($token === null) { $counter?->add(); }
     try {
       return $handler(...$arguments);
     } finally {
-      $counter?->sub();
+      if ($token !== null) { WorkerActivity::leave($isTask, $token); } else { $counter?->sub(); }
     }
+  }
+
+  /**
+   * 登记 Worker 新实例，隔离重载前后的计数
+   *
+   * @param Server $server 原生服务
+   * @param int $workerId 当前槽位
+   * @return void 本实例心跳已启动
+   */
+  public static function workerStarted(Server $server, int $workerId): void
+  {
+    WorkerActivity::started($server, $workerId);
+  }
+
+  /**
+   * 停止 Worker 专属心跳，不中断任务续租
+   *
+   * @return void 退出排空不被心跳定时器阻塞
+   */
+  public static function workerExited(): void
+  {
+    WorkerActivity::exiting();
+  }
+
+  /**
+   * 合并原生 Worker 与低层直接回调计数
+   *
+   * @param bool $isTask 是否统计任务
+   * @return int 尚未完成的回调数量
+   */
+  private static function activeCount(bool $isTask): int
+  {
+    $counter = $isTask ? self::$activeTasks : self::$activeRequests;
+    return ($counter?->get() ?? 0) + WorkerActivity::count($isTask);
   }
 
   /**
@@ -167,7 +208,7 @@ final class ShutdownRuntime
   public static function stopping(Server $server): void
   {
     self::$isStopping?->set(1);
-    self::$expectedUserProcesses = $server->stats()['user_worker_num'] ?? null;
+    self::$expectedUserProcesses?->set($server->stats()['user_worker_num'] ?? 2147483647);
     self::write($server, 'stopping');
   }
 
@@ -179,13 +220,24 @@ final class ShutdownRuntime
    */
   public static function stopped(Server $server): StopResult
   {
-    $hasActiveCallbacks = (self::$activeTasks?->get() ?? 0) + (self::$activeRequests?->get() ?? 0) > 0;
+    $hasActiveCallbacks = self::activeCount(true) + self::activeCount(false) > 0;
     $result = match (true) {
       $hasActiveCallbacks, self::pendingUserProcesses($server) > 0 => StopResult::Forced,
-      self::$expectedUserProcesses !== count(self::$userProcesses[$server] ?? []) => StopResult::Unconfirmed,
+      self::expectedProcesses() !== count(self::$userProcesses[$server] ?? []) => StopResult::Unconfirmed,
       default => StopResult::Graceful,
     };
     return self::write($server, $result->value) ? $result : StopResult::Unconfirmed;
+  }
+
+  /**
+   * 读取共享的预期用户进程数
+   *
+   * @return int|null 尚未收到停止回调时返回 null
+   */
+  private static function expectedProcesses(): ?int
+  {
+    $count = self::$expectedUserProcesses?->get();
+    return $count === 2147483647 ? null : $count;
   }
 
   /**
@@ -211,16 +263,16 @@ final class ShutdownRuntime
   public static function read(string $pidFile, int $pid): ?array
   {
     $path = $pidFile . '.shutdown.json';
-    if (!is_file($path)) return null;
+    if (!is_file($path)) { return null; }
     try {
       $data = json_decode((string)file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
     } catch (Throwable $exception) {
       error_log('[Viswoole Shutdown] 停机回执不可用：' . $exception->getMessage());
       return null;
     }
-    if (!is_array($data) || ($data['pid'] ?? null) !== $pid) return null;
+    if (!is_array($data) || ($data['pid'] ?? null) !== $pid) { return null; }
     $identity = ServerProcessTree::identity($pid);
-    if ($identity !== null && ($data['identity'] ?? null) !== $identity) return null;
+    if ($identity !== null && ($data['identity'] ?? null) !== $identity) { return null; }
     return $data;
   }
 
@@ -234,12 +286,12 @@ final class ShutdownRuntime
   private static function write(Server $server, string $status): bool
   {
     $pidFile = $server->setting['pid_file'] ?? null;
-    if (!is_string($pidFile) || $pidFile === '') return false;
+    if (!is_string($pidFile) || $pidFile === '') { return false; }
     $data = ['pid' => $server->getMasterPid(), 'run_id' => self::$runId,
       'identity' => ServerProcessTree::identity($server->getMasterPid()), 'max_wait_time' => $server->setting['max_wait_time'],
       'reload_async' => $server->setting['reload_async'], 'status' => $status,
-      'active_tasks' => self::$activeTasks?->get() ?? 0, 'active_requests' => self::$activeRequests?->get() ?? 0,
-      'expected_user_processes' => self::$expectedUserProcesses,
+      'active_tasks' => self::activeCount(true), 'active_requests' => self::activeCount(false),
+      'expected_user_processes' => self::expectedProcesses(),
       'tracked_user_processes' => count(self::$userProcesses[$server] ?? []),
       'pending_user_processes' => self::pendingUserProcesses($server),
     ];
@@ -255,7 +307,7 @@ final class ShutdownRuntime
       error_log('[Viswoole Shutdown] ' . $exception->getMessage());
       return false;
     } finally {
-      if (is_file($temporary)) unlink($temporary);
+      if (is_file($temporary)) { unlink($temporary); }
     }
   }
 }

@@ -21,6 +21,7 @@ namespace Viswoole\Core\Server;
 
 use Swoole\Process;
 use Swoole\Server;
+use Viswoole\Core\Server\Worker\WorkerActivity;
 use Viswoole\Core\Console\Output;
 use Viswoole\Core\Facade\Event;
 use Viswoole\Core\FrameworkEvent;
@@ -41,6 +42,7 @@ class ServerEventHook
     'start' => [[ServerEventHook::class, 'onStart']],
     'shutdown' => [[ServerEventHook::class, 'onShutdown']],
     'beforeshutdown' => [[ServerEventHook::class, 'onBeforeShutdown']],
+    'workererror' => [[ServerEventHook::class, 'onWorkerError']],
     'workerexit' => [[ServerEventHook::class, 'onWorkerExit']],
     // 内置 workerStart 处理器必须排在最前：它将进程角色标记为 worker，
     // 连接池在 workerStart 中的 fill 依赖此标记判定"当前是合法的池归属进程"
@@ -185,12 +187,33 @@ class ServerEventHook
   private static function onWorkerStart(mixed ...$args): void
   {
     ProcessRole::markAsWorker();
+    ShutdownRuntime::workerStarted($args[0], $args[1]);
   }
 
-  /** @return void 只移除队列恢复定时器，不能清理业务任务仍在使用的定时器。 */
+  /**
+   * 清理 Manager 已确认异常退出的旧实例
+   *
+   * @param Server $server 原生服务
+   * @param int $workerId Worker 编号
+   * @param int $workerPid 异常退出的 PID
+   * @param int $exitCode 退出码
+   * @param int $signal 退出信号
+   * @return void 在途计数不污染替代实例
+   */
+  private static function onWorkerError(Server $server, int $workerId, int $workerPid, int $exitCode, int $signal): void
+  {
+    WorkerActivity::failed($workerPid);
+  }
+
+  /**
+   * 停止框架领取与心跳，允许业务任务继续排空
+   *
+   * @return void 不清理业务定时器或任务续租定时器
+   */
   private static function onWorkerExit(): void
   {
     TaskQueueRecoveryTimer::stop();
+    ShutdownRuntime::workerExited();
   }
 
   /**

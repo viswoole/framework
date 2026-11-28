@@ -144,6 +144,67 @@ final class ClusterRuntimeTest extends TestCase
   }
 
   /**
+   * 单个 Task Worker 被强杀后仍按同一身份重试
+   *
+   * @return void 替代进程完成同一任务，完成效果只有一次
+   */
+  public function testTaskWorkerCrashRecoversWithoutNodeRestart(): void
+  {
+    $node = $this->startNode('a');
+    $id = $node->request('/enqueue?duration=1')['ids'][0];
+    $this->await(fn (): bool => $this->redis->hExists($this->prefix . 'started', $id));
+    $old = $node->request('/kill-task')['taskPid'];
+    $this->await(fn (): bool => ($node->request('/')['taskPid'] ?? $old) !== $old);
+    $this->await(fn (): bool => $this->redis->hExists($this->prefix . 'results', $id));
+    self::assertSame(2, $this->results()[$id]['attempts']);
+    self::assertSame('1', $this->redis->hGet($this->prefix . 'completions', $id));
+  }
+
+  /**
+   * 永不返回的可调度任务超时后由替代实例重试
+   *
+   * @return void 自动续租不会无限占满容量
+   */
+  public function testHungTaskIsRetriedWithStableIdentity(): void
+  {
+    $node = $this->startNode('a');
+    $id = $node->request('/enqueue?duration=0.01&hang=1')['ids'][0];
+    $this->await(fn (): bool => $this->redis->hExists($this->prefix . 'results', $id));
+    self::assertSame($id, $this->results()[$id]['queueId']);
+    self::assertSame(2, $this->results()[$id]['attempts']);
+    self::assertSame('1', $this->redis->hGet($this->prefix . 'completions', $id));
+  }
+
+  /**
+   * Task Worker 事件循环完全阻塞后按租约恢复
+   *
+   * @return void 心跳回收不改变逻辑身份或重复完成效果
+   */
+  public function testBlockedTaskWorkerRecoversThroughLeaseRetry(): void
+  {
+    $node = $this->startNode('a');
+    $id = $node->request('/enqueue?duration=0.01&block=1')['ids'][0];
+    $this->await(fn (): bool => $this->redis->hExists($this->prefix . 'results', $id));
+    self::assertSame(2, $this->results()[$id]['attempts']);
+    self::assertSame('1', $this->redis->hGet($this->prefix . 'completions', $id));
+  }
+
+  /**
+   * Worker 0 异常退出后重新启动恢复扫描
+   *
+   * @return void 本机后续任务仍能被领取
+   */
+  public function testHttpWorkerRestartRestoresQueueRecovery(): void
+  {
+    $node = $this->startNode('a');
+    $old = $node->request('/kill-http')['pid'];
+    $this->await(fn (): bool => ($node->request('/')['pid'] ?? $old) !== $old);
+    $id = $node->request('/enqueue?duration=0.01')['ids'][0];
+    $this->await(fn (): bool => $this->redis->hExists($this->prefix . 'results', $id));
+    self::assertSame('1', $this->redis->hGet($this->prefix . 'completions', $id));
+  }
+
+  /**
    * 启动并等待节点 HTTP 就绪
    *
    * 注册清理早于探活，失败也不能残留进程。

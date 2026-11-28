@@ -120,6 +120,11 @@ namespace {
     $running = $redis->hIncrBy($prefix . 'running', $node, 1);
     $redis->hSet($prefix . 'max', $node, max($running, (int)$redis->hGet($prefix . 'max', $node)));
     $redis->hSet($prefix . 'started', $id, $node);
+    $record = $cache->store()->getQueueMetadata($id);
+    if (($task->data['block'] ?? false) && $record['attempts'] === 1) { while (true) {} }
+    if (($task->data['hang'] ?? false) && $record['attempts'] === 1) {
+      while (true) { Swoole\Coroutine::sleep(0.05); }
+    }
     try {
       Swoole\Coroutine::sleep((float)$task->data['duration']);
       $record = $cache->store()->getQueueMetadata($id);
@@ -141,12 +146,14 @@ namespace {
     'reload_async' => true, 'max_wait_time' => 3, 'log_file' => $spec['log']]);
   Server::$instance = $server;
   ShutdownRuntime::prepare();
+  \Viswoole\Core\Server\Worker\WorkerSupervisor::prepare($server, ['heartbeat_seconds' => 1, 'task_seconds' => 2]);
   $stop = static function (): void {
     (new ReflectionProperty(ShutdownRuntime::class, 'isStopping'))->getValue()->set(1);
     TaskQueueRecoveryTimer::stop();
   };
   $server->on('WorkerStart', static function (Swoole\Server $server, int $id) use ($workerStart): void {
     ProcessRole::markAsWorker();
+    ShutdownRuntime::workerStarted($server, $id);
     $workerStart($server, $id);
   });
   $server->on('Task', static fn (Swoole\Server $server, Swoole\Server\Task $task): mixed =>
@@ -154,13 +161,21 @@ namespace {
   $server->on('PipeMessage', $onPipeMessage);
   $server->on('Finish', static function (): void {});
   $server->on('BeforeShutdown', $stop);
-  $server->on('WorkerExit', static function (): void { TaskQueueRecoveryTimer::stop(); });
+  $server->on('WorkerExit', static function (): void {
+    TaskQueueRecoveryTimer::stop();
+    ShutdownRuntime::workerExited();
+  });
+  $server->on('WorkerError', static function ($server, int $id, int $pid): void {
+    \Viswoole\Core\Server\Worker\WorkerActivity::failed($pid);
+  });
   $server->on('Request', static function ($request, $response) use ($manager, $server, $stop, $node): void {
-    $result = ['node' => $node];
+    $result = ['node' => $node, 'pid' => getmypid(), 'taskPid' => $server->getWorkerPid(1)];
+    if ($request->server['request_uri'] === '/kill-task') { posix_kill($server->getWorkerPid(1), SIGKILL); }
+    if ($request->server['request_uri'] === '/kill-http') { Swoole\Timer::after(20, static fn () => posix_kill(getmypid(), SIGKILL)); }
     if ($request->server['request_uri'] === '/enqueue') {
       $result['ids'] = [];
       for ($index = 0; $index < (int)($request->get['count'] ?? 1); $index++) {
-        $result['ids'][] = $manager->emit('work', ['duration' => (float)($request->get['duration'] ?? 0.1)]);
+        $result['ids'][] = $manager->emit('work', ['duration' => (float)($request->get['duration'] ?? 0.1), 'hang' => ($request->get['hang'] ?? '') === '1', 'block' => ($request->get['block'] ?? '') === '1']);
       }
       if (($request->get['wakeOnly'] ?? '') === '1') {
         // 只关闭周期节拍，保留一次性容量唤醒；首条由测试显式领取，后续必须依赖真实IPC。

@@ -1,4 +1,7 @@
 <?php
+
+/* 职责：装配原生服务、生命周期钩子与 Worker 监督；业务执行由事件和任务模块负责。 */
+
 /*
  *  +----------------------------------------------------------------------
  *  | Viswoole [基于swoole开发的高性能快速开发框架]
@@ -15,7 +18,6 @@ declare(strict_types=1);
 
 namespace Viswoole\Core;
 
-
 use Closure;
 use Exception;
 use Socket;
@@ -27,6 +29,7 @@ use Viswoole\Core\Exception\Handle;
 use Viswoole\Core\Exception\ServerException;
 use Viswoole\Core\Exception\ServerNotFoundException;
 use Viswoole\Core\Server\ProcessRole;
+use Viswoole\Core\Server\Worker\WorkerSupervisor;
 use Viswoole\Core\Server\ServerEventHook;
 use Viswoole\Core\Server\Shutdown\ShutdownPolicy;
 use Viswoole\Core\Server\Shutdown\ShutdownRuntime;
@@ -89,11 +92,11 @@ class Server
   /**
    * @var string 默认异常处理类
    */
-  const string DEFAULT_EXCEPTION_HANDLE = Handle::class;
+  public const string DEFAULT_EXCEPTION_HANDLE = Handle::class;
   /**
    * @var array Swoole\Server 构造参数默认值（host/port/mode/sock_type）
    */
-  const array DEFAULT_CONSTRUCT_ARGUMENTS = [
+  public const array DEFAULT_CONSTRUCT_ARGUMENTS = [
     //指定监听的 ip 地址。
     'host' => '0.0.0.0',
     //指定监听的端口
@@ -154,10 +157,10 @@ class Server
    */
   public function getConfig(): array
   {
-    if (isset($this->config)) return $this->config;
+    if (isset($this->config)) { return $this->config; }
     $config = $this->loadDefinition();
     // 判断异常处理方法
-    if (!isset($config['exception_handle'])) $config['exception_handle'] = self::DEFAULT_EXCEPTION_HANDLE;
+    if (!isset($config['exception_handle'])) { $config['exception_handle'] = self::DEFAULT_EXCEPTION_HANDLE; }
 
     // 服务构造参数
     $config['construct'] = array_merge(
@@ -290,6 +293,7 @@ class Server
     // 设置配置
     $server->set($this->config['options']);
     ShutdownRuntime::prepare();
+    WorkerSupervisor::prepare($server, $this->config['worker_supervisor'] ?? []);
     // 注册监听事件
     foreach ($events as $event_name => $handler) {
       $server->on($event_name, $handler);
@@ -326,7 +330,7 @@ class Server
   public function start(bool $daemonize = false): void
   {
     $serverName = $this->serverName;
-    if ($this->isStart) throw new ServerException("{$serverName}服务已在运行中，请勿重复启动服务。");
+    if ($this->isStart) { throw new ServerException("{$serverName}服务已在运行中，请勿重复启动服务。"); }
     $this->isStart = true;
     // 在触发启动事件前标记 master 角色：ServerStarting 监听器已处于服务启动
     // 流程内，其 Db/Cache 调用应遵循非 worker 进程短连接语义，而非 CLI 池行为
@@ -334,10 +338,10 @@ class Server
     // 触发ServerStarting事件
     $this->event->emit(FrameworkEvent::ServerStarting, [$this]);
     // 进程守护
-    if ($daemonize) $this->server->set([Constant::OPTION_DAEMONIZE => $daemonize]);
+    if ($daemonize) { $this->server->set([Constant::OPTION_DAEMONIZE => $daemonize]); }
     $result = $this->server->start();
     $this->isStart = false;
-    if (!$result) throw new ServerException("{$serverName}服务启动失败");
+    if (!$result) { throw new ServerException("{$serverName}服务启动失败"); }
   }
 
   /**

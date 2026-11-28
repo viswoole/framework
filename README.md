@@ -77,3 +77,40 @@ Db::startTransaction(function (): void {
 `TaskQueue` 的低层默认 `enqueue()`/`persist()` 仍支持直接获取投递信封；`enqueue(..., ready: true)` 登记为共享待领取任务。框架 `TaskManager` 使用共享模式。`QueueStoreInterface` 的容量计数和 `updateQueue` 的 capacity 条件必须由驱动在同一原子操作中实现，不能使用先读数量后独立写入的方式替代。
 
 集群验证位于 `tests/TaskQueue/ClusterDispatchTest.php` 与 `ClusterRuntimeTest.php`，分别覆盖真实 Redis 条件竞争以及两个真实 Swoole 节点的分担、容量、故障接管和本机同步调用。测试必须连接隔离 Redis。
+
+### Worker 故障恢复与停机
+
+框架在服务启动前分配共享观测表，并注册一个独立的监督用户进程。每个 HTTP/Task Worker 每 250ms 更新心跳；监督进程每 100ms 检查一次。监督进程不访问 Redis、不领取任务，也不执行业务。
+
+#### 配置
+
+在 `server.servers.<服务名>` 下设置 `worker_supervisor`，与 `options` 同级：
+
+```php
+'worker_supervisor' => [
+  'heartbeat_seconds' => 30,
+  'task_seconds' => 300,
+],
+```
+
+两项均要求非负整数秒，0 分别关闭该项超时回收。省略时使用上面的默认值。`heartbeat_seconds` 表示事件循环停止更新心跳的允许时间；正常让出协程的长请求不会因请求时长触发此限制。`task_seconds` 从 Task 回调进入开始计算，包括同步任务与非持久化任务；后续进入的任务不会延长已运行任务的期限。它与入队有效期、Redis 执行租约、停机 `max_wait_time` 是不同的限制。
+
+事件循环被阻塞，或任意任务超过执行期限时，监督进程核对 Worker 编号和 PID 后强杀整个 Worker，由 Swoole Manager 拉起替代实例。这会中断同一 Worker 内其他任务与请求。需要正常长时间运行的任务应调整服务级期限；0 会放弃该项保护。不要将心跳期限设置得接近日常 CPU 密集操作、GC 或宿主机调度暂停的时长。
+
+#### 退出与队列恢复
+
+在途计数按进程实例隔离。Manager 的 WorkerError 回调清理异常退出实例，并记录中断数量；替代 Worker 不继承旧计数。正常重载期间新旧实例可以并存，旧实例的 finally 只清理自身记录。
+
+持久化任务在 Worker 中断后仍保留队列事实，按执行租约过期、失败退避、有限重试恢复，逻辑队列身份不变；超时回收不另外补发任务。旧令牌不能确认新租约。非持久化任务、HTTP 请求及同步调用不具有持久化重试保证。
+
+此机制仍是至少一次执行。外部副作用成功后、ACK 前被强杀，可能重试执行；处理器必须使用业务唯一约束、状态条件或第三方幂等键。监督进程不会回滚已发生的外部副作用。
+
+#### 优雅停机与重载
+
+整服停机先设置共享停止标记，暂停新任务及恢复领取。监督进程停止回收并确认退出，将排空与强停交给原有停机协议。WorkerExit 只清理框架领取和心跳定时器，保留业务任务仍在使用的续租定时器。
+
+停机期间异常中断的实例记录保留，用于将结果判为 forced，不能清理后伪报 graceful。用户进程预期数量通过共享原子变量传递，避免停机回调与最终回执处于不同进程时丢失信息。
+
+#### 验证
+
+`tests/TaskQueue/WorkerFaultTest.php` 使用独立进程组验证强杀、HTTP 事件循环阻塞、任务无限等待、正常重载排空、停机超时。`ClusterRuntimeTest.php` 使用独立 Redis 前缀验证单 Task Worker 强杀、执行超时重试及 Worker 0 重启后的队列领取。运行器清理整个测试进程组；不需要重启业务服务。
