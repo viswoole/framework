@@ -63,9 +63,14 @@ class TaskManager
   protected ?TaskQueue $taskQueue = null;
 
   /**
+   * 装配任务管理器及服务事件
+   *
+   * fork之前登记内部容量消息和任务消费入口，不在构造阶段访问任务存储。
+   *
    * @param CacheManager $cache 缓存管理器，用于任务队列的持久化存储
    * @param Config $config 框架配置实例，用于读取 task.store 队列缓存通道
    *   与 task.lease_seconds 租约及 task.retry 重试配置
+   * @return void 服务事件和本机启动身份已登记
    */
   public function __construct(
     /**
@@ -81,6 +86,9 @@ class TaskManager
     ));
     ServerEventHook::addEvent('workerStart', function (SwooleServer $server, int $workerId): void {
       $this->startQueueRecovery($server, $workerId);
+    });
+    ServerEventHook::addCapacityHandler(function (SwooleServer $server, int $sourceWorkerId, mixed $message): void {
+      $this->receiveCapacitySignal($server, $sourceWorkerId, $message);
     });
     ServerEventHook::addEvent('task', function (SwooleServer $server, SwooleTask $task): mixed {
       // 透传 onTask 返回值（Swoole 语义：onTask 返回值作为任务结果发送给 Worker 进程）

@@ -135,6 +135,7 @@ namespace {
   $hooks = (new ReflectionProperty(ServerEventHook::class, 'handles'))->getValue();
   $workerStart = end($hooks['workerstart']);
   $onTask = end($hooks['task']);
+  $onPipeMessage = ServerEventHook::getEventHooks()['pipemessage'];
   $server = new Swoole\Http\Server('127.0.0.1', $spec['port'], SWOOLE_PROCESS);
   $server->set(['worker_num' => 1, 'task_worker_num' => 1, 'task_enable_coroutine' => true,
     'reload_async' => true, 'max_wait_time' => 3, 'log_file' => $spec['log']]);
@@ -150,6 +151,7 @@ namespace {
   });
   $server->on('Task', static fn (Swoole\Server $server, Swoole\Server\Task $task): mixed =>
     ShutdownRuntime::runTask($onTask, [$server, $task]));
+  $server->on('PipeMessage', $onPipeMessage);
   $server->on('Finish', static function (): void {});
   $server->on('BeforeShutdown', $stop);
   $server->on('WorkerExit', static function (): void { TaskQueueRecoveryTimer::stop(); });
@@ -159,6 +161,14 @@ namespace {
       $result['ids'] = [];
       for ($index = 0; $index < (int)($request->get['count'] ?? 1); $index++) {
         $result['ids'][] = $manager->emit('work', ['duration' => (float)($request->get['duration'] ?? 0.1)]);
+      }
+      if (($request->get['wakeOnly'] ?? '') === '1') {
+        // 只关闭周期节拍，保留一次性容量唤醒；首条由测试显式领取，后续必须依赖真实IPC。
+        foreach ((new ReflectionProperty(TaskQueueRecoveryTimer::class, 'timerIds'))->getValue() as $timerId) {
+          if (Swoole\Timer::exists($timerId)) { Swoole\Timer::clear($timerId); }
+        }
+        (new ReflectionProperty(TaskManager::class, 'nextQueueScanAt'))->setValue($manager, 0);
+        (new ReflectionMethod(TaskManager::class, 'recoverTasks'))->invoke($manager, $server);
       }
     }
     if ($request->server['request_uri'] === '/sync') { $result['result'] = $manager->emitWait('where', [], 1); }

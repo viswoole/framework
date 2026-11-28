@@ -79,6 +79,18 @@ namespace {
   final class LifecycleBrokenRedis extends \Viswoole\Cache\Driver\Redis
   {
     /**
+     * 提供无网络依赖的测试时钟
+     *
+     * 恢复器先固定时间窗口；不能在到期索引故障注入之前意外访问真实Redis。
+     *
+     * @return float 当前测试时间
+     */
+    public function now(): float
+    {
+      return microtime(true);
+    }
+
+    /**
      * 返回无在途任务，不连接 Redis，保留真实到期扫描故障路径。
      * @param string $instanceId 节点身份
      * @return int 固定零

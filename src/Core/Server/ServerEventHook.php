@@ -1,4 +1,5 @@
 <?php
+
 /**
  * 职责：协调服务事件和退出清理；具体队列状态由任务模块管理。
  */
@@ -26,6 +27,7 @@ use Viswoole\Core\FrameworkEvent;
 use Viswoole\Core\Server\Shutdown\ShutdownRuntime;
 use Viswoole\Core\Server\Shutdown\StopResult;
 use Viswoole\Core\Server\Task\TaskQueueRecoveryTimer;
+use Viswoole\Core\Server\Task\TaskQueueCapacitySignal;
 
 /**
  * Swoole 服务端事件钩子，统一管理服务生命周期事件的注册与分发
@@ -44,6 +46,25 @@ class ServerEventHook
     // 连接池在 workerStart 中的 fill 依赖此标记判定"当前是合法的池归属进程"
     'workerstart' => [[ServerEventHook::class, 'onWorkerStart']],
   ];
+
+  /**
+   * @var array<int,callable> 内部容量消息接收器，与应用PipeMessage回调隔离
+   */
+  private static array $capacityHandlers = [];
+
+  /**
+   * 注册框架内部容量接收器
+   *
+   * 原生IPC共用事件，内部消息不能穿透业务回调的参数契约或被其异常阻断。
+   *
+   * @param callable $handler 容量消息回调
+   * @return void 内部路由及原生事件已登记
+   */
+  public static function addCapacityHandler(callable $handler): void
+  {
+    self::$capacityHandlers[] = $handler;
+    self::$handles['pipemessage'] ??= [];
+  }
 
   /**
    * 批量注册事件处理器
@@ -81,10 +102,10 @@ class ServerEventHook
       $events[$event] = function (mixed ...$args) use ($event) {
         // 透传处理器返回值：Swoole 事件中仅 onTask 的返回值有语义（任务结果回传 Worker 进程）
         if ($event === 'task') {
-          return ShutdownRuntime::runTask(fn(mixed ...$taskArgs): mixed => self::dispatch($event, $taskArgs), $args);
+          return ShutdownRuntime::runTask(fn (mixed ...$taskArgs): mixed => self::dispatch($event, $taskArgs), $args);
         }
         if (in_array($event, ['request', 'receive', 'packet', 'message'], true)) {
-          return ShutdownRuntime::runRequest(fn(mixed ...$requestArgs): mixed => self::dispatch($event, $requestArgs), $args);
+          return ShutdownRuntime::runRequest(fn (mixed ...$requestArgs): mixed => self::dispatch($event, $requestArgs), $args);
         }
         return self::dispatch($event, $args);
       };
@@ -99,6 +120,7 @@ class ServerEventHook
    * 返回值有语义（将任务结果回传给 Worker 进程并触发 onFinish），
    * 其余事件回调的返回值 Swoole 一律忽略；因此调度链路必须透传返回值，
    * 同一事件注册多个处理器时，仅最后一个处理器的返回值生效。
+   * 内部容量消息只进入独立接收器，不穿透应用PipeMessage回调；普通IPC保持既有分发顺序。
    *
    * @param string $event 事件名称
    * @param array $args 传递给事件处理器的参数列表
@@ -106,7 +128,8 @@ class ServerEventHook
    */
   private static function dispatch(string $event, array $args): mixed
   {
-    $handlers = self::$handles[$event] ?? null;
+    $isCapacitySignal = $event === 'pipemessage' && ($args[2] ?? null) instanceof TaskQueueCapacitySignal;
+    $handlers = $isCapacitySignal ? self::$capacityHandlers : (self::$handles[$event] ?? null);
     $result = null;
     if (!is_null($handlers)) {
       foreach ($handlers as $handler) {

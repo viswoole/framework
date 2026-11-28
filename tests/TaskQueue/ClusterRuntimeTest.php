@@ -85,6 +85,23 @@ final class ClusterRuntimeTest extends TestCase
   }
 
   /**
+   * 原生IPC在不依赖周期扫描时连续补位
+   *
+   * 首次只领取一个任务，关闭周期定时器后其余任务必须由真实Task Worker容量提示推进。
+   *
+   * @return void 逻辑身份稳定且每条仅完成一次
+   */
+  public function testCapacitySignalRefillsWithoutPeriodicPolling(): void
+  {
+    $node = $this->startNode('a');
+    $ids = $node->request('/enqueue?count=8&duration=0.01&wakeOnly=1')['ids'];
+    $this->await(fn (): bool => $this->redis->hLen($this->prefix . 'results') === 8);
+    self::assertEqualsCanonicalizing($ids, array_column($this->results(), 'queueId'));
+    self::assertSame(['1'], array_values(array_unique($this->redis->hVals($this->prefix . 'completions'))));
+    self::assertSame('1', $this->redis->hGet($this->prefix . 'max', 'a'));
+  }
+
+  /**
    * 执行节点退出后保留同一逻辑身份
    *
    * 在真实 Task Worker 已进入处理器后终止节点，另一节点按租约与重试流程接管。

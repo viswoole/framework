@@ -38,6 +38,9 @@ final readonly class TaskQueueConsumer
 
   /**
    * 认领任务并驱动校验、执行与确认的完整消费流程
+   *
+   * 只有确认释放本机共享分配容量才通知补位；通知失败不改变业务返回值或队列提交结果。
+   *
    * @param Task $task 原始投递
    * @param Server $server 服务实例
    * @param array{validate: callable, handle: callable} $callbacks 主题校验和业务处理
@@ -60,7 +63,7 @@ final readonly class TaskQueueConsumer
       ($callbacks['validate'])();
     } catch (Throwable $exception) {
       try {
-        $this->queue->fail($lease, $exception->getMessage(), true);
+        if ($this->queue->fail($lease, $exception->getMessage(), true)) { $this->notifyReleased($lease, $server); }
       } catch (Throwable $storageFailure) {
         // 终态提交失败不能让异常穿透消费入口；租约到期由恢复扫描进入失败流程。
         TaskQueueLog::write('校验失败状态提交异常，等待租约接管：' . $lease['queueId'], [
@@ -75,7 +78,7 @@ final readonly class TaskQueueConsumer
         $task->data = $this->queue->decodeDelivery($task->data);
       } catch (Throwable $exception) {
         // 载荷无法恢复的任务重试注定失败，直接终态进入失败队列供人工处置。
-        $this->recordFailure($lease, $exception, true);
+        if ($this->recordFailure($lease, $exception, true)) { $this->notifyReleased($lease, $server); }
         return false;
       }
       $proxy = new TaskProxy($task, fn (): bool => $this->queue->renew($lease));
@@ -84,12 +87,29 @@ final readonly class TaskQueueConsumer
         TaskQueueLog::write('任务完成但 ACK 未提交，租约已失效：' . $lease['queueId']);
         return false;
       }
+      $this->notifyReleased($lease, $server);
       return $result;
     } catch (Throwable $exception) {
-      $this->recordFailure($lease, $exception);
+      if ($this->recordFailure($lease, $exception)) { $this->notifyReleased($lease, $server); }
       return false;
     } finally {
       if ($timer !== false && Timer::exists($timer)) { Timer::clear($timer); }
+    }
+  }
+
+  /**
+   * 提示共享领取所预占的本机容量已经释放
+   *
+   * 低层直投未占用节点分配预算，不发送无接收器的额外IPC。
+   *
+   * @param array $lease 已确认提交的执行租约
+   * @param Server $server 当前服务
+   * @return void 仅本机共享分配发送提示
+   */
+  private function notifyReleased(array $lease, Server $server): void
+  {
+    if (isset($lease['dispatchInstanceId']) && $lease['dispatchInstanceId'] === $this->instanceId) {
+      TaskQueueCapacitySignal::notify($server);
     }
   }
 
@@ -122,15 +142,19 @@ final readonly class TaskQueueConsumer
 
   /**
    * 记录任务执行失败并留痕原始异常
+   *
+   * 只有状态提交确认成功才返回容量释放，未知回执继续保留租约恢复。
+   *
    * @param array $lease 当前执行令牌
    * @param Throwable $exception 原始异常
    * @param bool $terminal 是否直接进入失败队列
-   * @return void
+   * @return bool 失败状态是否确认提交并释放容量
    */
-  private function recordFailure(array $lease, Throwable $exception, bool $terminal = false): void
+  private function recordFailure(array $lease, Throwable $exception, bool $terminal = false): bool
   {
+    $isReleased = false;
     try {
-      $this->queue->fail($lease, $exception::class . ': ' . $exception->getMessage(), $terminal);
+      $isReleased = $this->queue->fail($lease, $exception::class . ': ' . $exception->getMessage(), $terminal);
     } catch (Throwable $storageFailure) {
       TaskQueueLog::write(
         '记录任务失败状态异常，等待租约恢复',
@@ -138,5 +162,6 @@ final readonly class TaskQueueConsumer
       );
     }
     TaskQueueLog::write('任务执行异常：' . $lease['queueId'], ['exception' => (string)$exception]);
+    return $isReleased;
   }
 }
