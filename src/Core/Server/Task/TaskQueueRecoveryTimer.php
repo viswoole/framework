@@ -86,6 +86,19 @@ final class TaskQueueRecoveryTimer
   }
 
   /**
+   * 查询Worker是否已退出停排
+   *
+   * defer返回false既可能是停机保护也可能是定时器创建故障；调用方据此区分，
+   * 避免把Worker退出后的正常停排记为误导性故障日志。
+   *
+   * @return bool Worker退出后已拒绝一切排程时为true
+   */
+  public static function isStopped(): bool
+  {
+    return self::$isStopped;
+  }
+
+  /**
    * 停止Worker全部队列定时器
    *
    * 同时取消周期和一次性唤醒，reload退出也不得继续接收新任务。

@@ -46,8 +46,11 @@ final class TaskQueueCapacitySignal
           TaskQueueLog::write('容量释放通知异常，等待周期领取', ['exception' => (string)$error]);
         }
       });
-      if ($timer === false) { TaskQueueLog::write('容量释放通知定时器创建失败，等待周期领取');
-        return; }
+      if ($timer === false) {
+        // Worker退出后的停排保护同样返回false，静默跳过，只对真实创建故障留痕。
+        if (!TaskQueueRecoveryTimer::isStopped()) { TaskQueueLog::write('容量释放通知定时器创建失败，等待周期领取'); }
+        return;
+      }
       self::$pending[$server] = $timer;
     } catch (Throwable $error) {
       TaskQueueLog::write('容量释放通知安排失败，等待周期领取', ['exception' => (string)$error]);
