@@ -102,4 +102,39 @@ class ContainerCoroutineTest extends TestCase
     });
     self::assertTrue($result);
   }
+
+  /**
+   * 对象实例绑定在协程内注册后 has/get 必须可见
+   *
+   * 实例绑定经 setSingleInstance 写入协程上下文而非 instances 属性，
+   * has 需对称检查，否则协程内引导容器（如 CLI 协程脚本）时
+   * get(实例绑定) 会恒抛 NotFoundException。
+   */
+  public function testInstanceBindingInsideCoroutineIsVisibleToGet(): void
+  {
+    $instance = new \stdClass();
+    $result = null;
+    run(function () use ($instance, &$result) {
+      $this->app->bind('test.co_instance', $instance);
+      $result = [
+        'has' => $this->app->has('test.co_instance'),
+        'resolved' => $this->app->get('test.co_instance'),
+      ];
+    });
+    self::assertTrue($result['has'], '协程内实例绑定应被 has 识别');
+    self::assertSame($instance, $result['resolved'], 'get 应返回绑定的同一实例，而非重新实例化');
+  }
+
+  /**
+   * 非协程实例绑定行为回归
+   *
+   * has 的协程对称检查不得影响非协程路径：实例仍写入进程级实例池并正常解析。
+   */
+  public function testInstanceBindingOutsideCoroutineStaysVisible(): void
+  {
+    $instance = new \stdClass();
+    $this->app->bind('test.plain_instance', $instance);
+    self::assertTrue($this->app->has('test.plain_instance'));
+    self::assertSame($instance, $this->app->get('test.plain_instance'));
+  }
 }

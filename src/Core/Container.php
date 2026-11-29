@@ -173,12 +173,19 @@ abstract class Container implements ArrayAccess, IteratorAggregate, Countable
   /**
    * 判断容器中是否绑定或实例化了指定标识
    *
+   * 对象实例在协程环境由 setSingleInstance 写入协程上下文而非 instances 属性，
+   * has 必须对称检查，否则协程内 get(实例绑定) 恒抛 NotFoundException
+   * （非协程引导不受影响，单例实例仍写入进程级实例池）。
+   *
    * @param string $id 绑定标识或类名
    * @return bool 存在绑定或实例返回 true
    */
   public function has(string $id): bool
   {
-    return isset($this->bindings[$id]) || isset($this->instances[$id]);
+    if (isset($this->bindings[$id]) || isset($this->instances[$id])) {
+      return true;
+    }
+    return Coroutine::isCoroutine() && is_object($this->getSingleton($id));
   }
 
   /**
