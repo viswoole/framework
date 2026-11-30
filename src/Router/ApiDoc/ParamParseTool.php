@@ -1,4 +1,5 @@
 <?php
+
 /*
  *  +----------------------------------------------------------------------
  *  | Viswoole [基于swoole开发的高性能快速开发框架]
@@ -53,16 +54,23 @@ class ParamParseTool
     $ignoreRules = self::parseIgnoreRules($reflector);
     // 读取全局配置并应用排除规则
     $globalBody = self::filterGlobalFields(
-      config('router.api_doc.body', []), IgnoreGlobal::SOURCE_BODY, $ignoreRules
+      config('router.api_doc.body', []),
+      IgnoreGlobal::SOURCE_BODY,
+      $ignoreRules
     );
     $globalHeader = self::filterGlobalFields(
-      config('router.api_doc.header', []), IgnoreGlobal::SOURCE_HEADER, $ignoreRules
+      config('router.api_doc.header', []),
+      IgnoreGlobal::SOURCE_HEADER,
+      $ignoreRules
     );
     $globalQuery = self::filterGlobalFields(
-      config('router.api_doc.query', []), IgnoreGlobal::SOURCE_QUERY, $ignoreRules
+      config('router.api_doc.query', []),
+      IgnoreGlobal::SOURCE_QUERY,
+      $ignoreRules
     );
     $globalReturned = self::filterGlobalReturned(
-      config('router.api_doc.returned', []), $ignoreRules
+      config('router.api_doc.returned', []),
+      $ignoreRules
     );
     // 参数列表
     $parameters = $reflector->getParameters();
@@ -71,7 +79,7 @@ class ParamParseTool
     // 解析参数结构
     foreach ($parameters as $parameter) {
       $params = self::parseParamField($parameter, $docComment);
-      if (is_null($params)) continue;
+      if (is_null($params)) { continue; }
       foreach ($params as $source => $fields) {
         switch ($source) {
           case 'body':
@@ -90,7 +98,8 @@ class ParamParseTool
     // 如统一响应信封包装器，其构造完成后即为标准 Returned 实例，
     // 下游 instanceof 判断与文档输出均天然兼容）
     $returnedAttributes = $reflector->getAttributes(
-      Returned::class, ReflectionAttribute::IS_INSTANCEOF
+      Returned::class,
+      ReflectionAttribute::IS_INSTANCEOF
     );
     // 解析返回值
     foreach ($returnedAttributes as $item) {
@@ -171,7 +180,7 @@ class ParamParseTool
    */
   private static function filterGlobalFields(array $fields, string $source, array $rules): array
   {
-    if (empty($rules)) return $fields;
+    if (empty($rules)) { return $fields; }
     foreach ($fields as $name => $field) {
       if (self::hitIgnoreRules($rules, $source, (string)$name)) {
         unset($fields[$name]);
@@ -191,7 +200,7 @@ class ParamParseTool
   private static function hitIgnoreRules(array $rules, string $source, ?string $name): bool
   {
     foreach ($rules as $rule) {
-      if ($rule->matches($source, $name)) return true;
+      if ($rule->matches($source, $name)) { return true; }
     }
     return false;
   }
@@ -205,7 +214,7 @@ class ParamParseTool
    */
   private static function filterGlobalReturned(array $returned, array $rules): array
   {
-    if (empty($rules)) return $returned;
+    if (empty($rules)) { return $returned; }
     foreach ($returned as $index => $item) {
       // returned 的标识为标题，按标题匹配字段名规则
       $title = $item instanceof Returned ? $item->title : null;
@@ -221,18 +230,23 @@ class ParamParseTool
    *
    * @param ReflectionParameter $parameter 反射参数
    * @param string $docComment 方法文档注释
+   * @param array<int,string> $visited 当前隐式依赖递归链
    * @return array{body:FieldStructure[],query:FieldStructure[],header:FieldStructure[]}|null 无参数来源注解时返回 null
    */
   private static function parseParamField(
     ReflectionParameter $parameter,
-    string              $docComment
+    string $docComment,
+    array $visited = [],
   ): ?array
   {
     $preInjects = $parameter->getAttributes(
-      BaseSourceInterface::class, ReflectionAttribute::IS_INSTANCEOF
+      BaseSourceInterface::class,
+      ReflectionAttribute::IS_INSTANCEOF
     );
     // 如果没有注解 则直接返回
-    if (empty($preInjects)) return null;
+    if (empty($preInjects)) {
+      return ImplicitParameterFields::parse($parameter, self::parseParamField(...), $visited);
+    }
     // 参数名称
     $name = $parameter->getName();
     // 参数描述
@@ -265,7 +279,11 @@ class ParamParseTool
         $fieldType = $parsedType === [] ? $type : $parsedType;
       }
       $params[$source][$name] = new FieldStructure(
-        $name, $description, $allowNull, $default, $fieldType
+        $name,
+        $description,
+        $allowNull,
+        $default,
+        $fieldType
       );
     }
     return $params;
@@ -286,7 +304,7 @@ class ParamParseTool
       'file' => FileParamInterface::class,
     ];
     foreach ($sources as $source => $interface) {
-      if ($instance instanceof $interface) return $source;
+      if ($instance instanceof $interface) { return $source; }
     }
     // 如果都没有匹配，则默认为 body
     return 'body';
