@@ -18,6 +18,7 @@ namespace Viswoole\Tests\Core\Server;
 use PHPUnit\Framework\TestCase;
 use Viswoole\Core\Server;
 use Viswoole\Core\Server\Action;
+use Viswoole\Core\Server\Shutdown\ServerProcessTree;
 
 /**
  * 服务 PID 文件判定回归测试（PID 复用防护）
@@ -91,6 +92,37 @@ class ServerPidReuseTest extends TestCase
       ob_end_clean();
     }
     self::assertFalse(proc_get_status($process)['running']);
+  }
+
+  /**
+   * 新实例发布运行回执前，旧回执不能导致新 PID 文件被清理。
+   *
+   * @return void 新 PID 仅在对应运行回执发布后可用
+   */
+  public function testNewPidSurvivesPreviousShutdownReceipt(): void
+  {
+    $pid = $this->spawnForeignProcess();
+    $identity = ServerProcessTree::identity($pid);
+    self::assertNotNull($identity);
+    $file = $this->pidFile();
+    $receipt = $file . '.shutdown.json';
+    file_put_contents($receipt, json_encode([
+      'pid' => $pid + 1,
+      'status' => 'graceful',
+    ], JSON_THROW_ON_ERROR));
+    file_put_contents($file, (string)$pid);
+
+    self::assertFalse(Action::getServerPid(self::TEST_SERVER));
+    self::assertFileExists($file);
+    self::assertSame((string)$pid, file_get_contents($file));
+
+    file_put_contents($receipt, json_encode([
+      'pid' => $pid,
+      'identity' => $identity,
+      'status' => 'running',
+    ], JSON_THROW_ON_ERROR));
+
+    self::assertSame($pid, Action::getServerPid(self::TEST_SERVER));
   }
 
   /**

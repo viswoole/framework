@@ -75,21 +75,17 @@ class Action
     if (!preg_match('/^[A-Za-z0-9_-]+$/', $server_name)) {
       throw new ServerException("非法的服务名称：{$server_name}，仅允许字母、数字、下划线和中划线");
     }
-    $pid_file = self::getPidFile($server_name);
-    //读取服务进程id 判断服务是否正在运行
-    $pid = null;
-    $status = false;
-    if (is_file($pid_file)) {
-      // 获取PID内容
-      $file_content = @file_get_contents($pid_file);
-      if (!empty($file_content)) {
-        $pid = (int)$file_content;
-        $status = self::isViswooleAlive($pid, $pid_file);
-        // 如果没有运行则删除pid文件
-        if (!$status) unlink($pid_file);
-      }
+    $pidFile = self::getPidFile($server_name);
+    $contents = @file_get_contents($pidFile);
+    if ($contents === false || $contents === '') return false;
+
+    $pid = (int)$contents;
+    $status = self::validateServerPid($pid, $pidFile);
+    // PID 文件由 Swoole 写入，清理前排除已经被新实例替换的内容。
+    if ($status === false && @file_get_contents($pidFile) === $contents) {
+      unlink($pidFile);
     }
-    return $status ? $pid : false;
+    return $status === true ? $pid : false;
   }
 
   /**
@@ -120,24 +116,24 @@ class Action
   }
 
   /**
-   * 判断 PID 是否为存活的本框架服务进程（信号存活 + 非僵尸态 + cmdline 匹配）
+   * 判定 PID 的进程归属及是否可以清理 PID 文件
    *
    * Linux 上优先用服务回执中的启动时刻验证 PID 归属，自定义入口也能识别。
-   * 没有回执的旧实例沿用命令行识别。
+   * 没有回执的旧实例沿用命令行识别；回执暂不匹配时保留 PID 文件等待下一次验证。
    *
    * @param int $pid 主进程 ID
    * @param string $pidFile 对应服务的 PID 文件
-   * @return bool 存活且身份匹配
+   * @return bool|null true 表示身份匹配，false 表示 PID 无效，null 表示待确认
    */
-  private static function isViswooleAlive(int $pid, string $pidFile): bool
+  private static function validateServerPid(int $pid, string $pidFile): ?bool
   {
     if ($pid <= 1 || !Process::kill($pid, 0)) return false;
     $cmdline = @file_get_contents("/proc/{$pid}/cmdline");
     if ($cmdline === false) return true;
     if ($cmdline === '') return false;
     if (is_file($pidFile . '.shutdown.json') && ServerProcessTree::identity($pid) !== null) {
-      // 已有回执时旧启动身份不得回退到命令行匹配，以免误停复用该 PID 的进程。
-      return ShutdownRuntime::read($pidFile, $pid) !== null;
+      // Swoole 先写 PID，启动回调才发布回执。旧回执既不能授权发信号，也不能据此删除新 PID。
+      return ShutdownRuntime::read($pidFile, $pid) !== null ? true : null;
     }
     return stripos(str_replace("\0", ' ', $cmdline), 'viswoole') !== false;
   }
