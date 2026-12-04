@@ -17,6 +17,10 @@ use Viswoole\Core\Server\Shutdown\ShutdownRuntime;
 trait TaskClusterDispatch
 {
   /**
+   * @var int 下一次优先检查的本机 Task Worker 相对序号
+   */
+  private int $nextTaskWorker = 0;
+  /**
    * @var bool 当前 Worker 是否有尚未结束的领取轮次
    */
   private bool $isQueueDispatching = false;
@@ -90,9 +94,9 @@ trait TaskClusterDispatch
       if ($capacity === 0) { return; }
       $queue = $this->taskQueue();
       $active = $queue->assignedCount($this->instanceId);
-      $processed = $queue->recover(fn (array $data): int|false => $this->dispatchLocally($server, $data), [
+      $processed = $queue->recover(fn (array $data): int|false|null => $this->dispatchLocally($server, $data), [
         'instanceId' => $this->instanceId, 'capacity' => $capacity, 'topics' => array_keys($this->topics),
-        'canContinue' => static fn (): bool => !ShutdownRuntime::isStopping(),
+        'canContinue' => fn (): bool => !ShutdownRuntime::isStopping() && $this->idleTaskWorker($server) !== null,
       ]);
       // 容量补位可能恰在两次入队之间；只有常规周期空扫描才能进入一秒节流，避免ACK把下一批任务推迟。
       if ($active > 0 || $processed > 0 || $this->isCapacityScan) { $this->nextQueueScanAt = 0; }
@@ -119,7 +123,11 @@ trait TaskClusterDispatch
    * @param mixed $message 原生IPC消息
    * @return void 有效提示已合并
    */
-  protected function receiveCapacitySignal(SwooleServer $server, int $sourceWorkerId, mixed $message): void
+  protected function receiveCapacitySignal(
+    SwooleServer $server,
+    int $sourceWorkerId,
+    mixed $message,
+  ): void
   {
     $firstTaskWorker = (int)($server->setting['worker_num'] ?? 0);
     $taskWorkers = (int)($server->setting['task_worker_num'] ?? 0);
@@ -172,7 +180,7 @@ trait TaskClusterDispatch
   /**
    * 计算本机持久化任务预算
    *
-   * 非协程任务按进程数计算，协程任务使用每进程预算汇总为节点上限；本机进程分配交由 Swoole。
+   * 非协程任务按进程数计算，协程任务使用每进程预算汇总为节点上限；实际投递还须找到可接收 IPC 的进程。
    *
    * @param SwooleServer $server 实际运行配置
    * @return int 本机队列任务并发上限，无 Task Worker 时为0
@@ -191,19 +199,43 @@ trait TaskClusterDispatch
   }
 
   /**
+   * 从轮转位置寻找可接收下一次回调的进程
+   *
+   * 原生状态使用绝对 Worker ID，task() 接收相对序号。已让出执行权的协程
+   * 仍占节点在途预算，但其进程可以接收其他任务。
+   *
+   * @param SwooleServer $server 本机原生服务
+   * @return int|null 可接收任务的相对进程序号，全忙时为空
+   */
+  private function idleTaskWorker(SwooleServer $server): ?int
+  {
+    $count = (int)$server->setting['task_worker_num'];
+    $first = (int)($server->setting['worker_num'] ?? 1);
+    for ($offset = 0; $offset < $count; ++$offset) {
+      $index = ($this->nextTaskWorker + $offset) % $count;
+      if ($server->getWorkerStatus($first + $index) === SWOOLE_WORKER_IDLE) { return $index; }
+    }
+    return null;
+  }
+
+  /**
    * 把已分配任务交给本机 Swoole
    *
    * 停机竞争和 IPC 失败仍由队列状态机释放资格、恢复投递，不转发至其他节点。
    *
    * @param SwooleServer $server 本机服务
    * @param array $data 不透明队列信封
-   * @return int|false 原生投递结果
+   * @return int|false|null 原生投递结果；空值表示尚未调用原生投递，本轮应让出容量
    */
-  private function dispatchLocally(SwooleServer $server, array $data): int|false
+  private function dispatchLocally(SwooleServer $server, array $data): int|false|null
   {
     if (ShutdownRuntime::isStopping()) { return false; }
     try {
-      $result = $server->task($data);
+      // Redis 领取会让出协程，原先空闲的进程可能已忙。交接前复核，避免全忙时继续排入 IPC。
+      $worker = $this->idleTaskWorker($server);
+      if ($worker === null) { return null; }
+      $this->nextTaskWorker = $worker + 1;
+      $result = $server->task($data, $worker);
       if ($result === false) { TaskQueueLog::write('队列任务本机投递失败：' . $data['queueId'], ['topic' => $data['topic'], 'attempts' => $data['attempts'] ?? 0]); }
       return $result;
     } catch (Throwable $error) {

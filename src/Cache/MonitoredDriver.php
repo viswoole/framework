@@ -26,6 +26,7 @@ use Viswoole\Cache\Contract\AtomicCacheDriverInterface;
 use Viswoole\Cache\Contract\CacheDriverInterface;
 use Viswoole\Cache\Contract\CacheTagInterface;
 use Viswoole\Cache\Contract\QueueStoreInterface;
+use Viswoole\Cache\Contract\RedisScriptExecutor;
 use Viswoole\Monitor\TraceContext;
 
 /**
@@ -38,7 +39,7 @@ use Viswoole\Monitor\TraceContext;
  *
  * @see CacheDriverInterface 被装饰的驱动接口
  */
-final readonly class MonitoredDriver implements QueueStoreInterface
+final readonly class MonitoredDriver implements QueueStoreInterface, RedisScriptExecutor
 {
   /**
    * 构造装饰器
@@ -55,6 +56,21 @@ final readonly class MonitoredDriver implements QueueStoreInterface
      */ private string $store
   )
   {
+  }
+
+  /**
+   * 执行单条 Redis Lua 命令
+   *
+   * @inheritDoc
+   */
+  public function eval(string $script, array $arguments, int $keyCount): mixed
+  {
+    if (!$this->driver instanceof RedisScriptExecutor) {
+      throw new RuntimeException('当前缓存驱动不支持 Redis 脚本');
+    }
+    // 监控记录操作名，脚本和参数可能包含敏感数据。
+    return TraceContext::measure(['type' => 'cache', 'store' => $this->store, 'operation' => 'eval'],
+      fn (): mixed => $this->driver->eval($script, $arguments, $keyCount));
   }
 
   /**

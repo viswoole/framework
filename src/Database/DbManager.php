@@ -202,10 +202,24 @@ class DbManager
    */
   public function saveDebugInfo(RunInfo $debugInfo): void
   {
+    $this->publishRunInfo($debugInfo, true);
+  }
+
+  /**
+   * 发布查询运行信息并控制调试日志中的参数展开
+   *
+   * 原生查询的绑定值交给监听器，调试日志继续保留 SQL 占位符。
+   *
+   * @param RunInfo $debugInfo 查询运行信息
+   * @param bool $expandBindings 是否在调试输出中展开绑定
+   * @return void 查询运行信息已交给配置的诊断出口
+   */
+  private function publishRunInfo(RunInfo $debugInfo, bool $expandBindings): void
+  {
     if ($this->debug()) {
       $manner = $this->debugInfoSaveManner();
       $time = $debugInfo->time['cost_time_s'];
-      $sql = $debugInfo->sql->toString();
+      $sql = $expandBindings ? $debugInfo->sql->toString() : $debugInfo->sql->sql;
       $cache = $debugInfo->cache ? 'true' : 'false';
       $log = "$sql [Runtime:{$time}s,Cache:$cache]";
       if ($manner & self::DEBUG_SAVE_CONSOLE) {
@@ -460,7 +474,7 @@ class DbManager
     $start = microtime(true);
     $result = $channel->query($sql, $bindings, $master);
     // 原生查询同样记录运行信息并触发监听器，覆盖范围与查询构建器一致
-    $this->recordNativeRunInfo($channel, $sql, $start);
+    $this->recordNativeRunInfo($channel, $sql instanceof Raw ? $sql : new Raw($sql, $bindings), $start);
     return $result;
   }
 
@@ -468,13 +482,14 @@ class DbManager
    * 为原生查询构建 RunInfo 并触发调试输出与监听器
    *
    * 原生路径不经过查询构建器的 setRunInfo，在此补齐等价信息：
-   * SQL/耗时/通道名/读写路由（路由由 PDO 通道执行时写入协程上下文）。
+   * SQL、绑定参数、耗时、通道名和读写路由。PDO 通道执行时记录实际路由。
    *
    * @param Channel $channel 执行查询的通道
-   * @param string|Raw $sql 已执行的 SQL
+   * @param Raw $sql 已执行的 SQL 及有效绑定
    * @param float $start 查询开始时间（微秒）
+   * @return void 已发布查询运行信息
    */
-  private function recordNativeRunInfo(Channel $channel, string|Raw $sql, float $start): void
+  private function recordNativeRunInfo(Channel $channel, Raw $sql, float $start): void
   {
     $end = microtime(true);
     $interval = $end - $start;
@@ -484,14 +499,13 @@ class DbManager
       'cost_time_s' => round($interval, 6),
       'cost_time_ms' => round($interval * 1000),
     ];
-    if (!$sql instanceof Raw) { $sql = new Raw($sql); }
-    $this->saveDebugInfo(new RunInfo(
+    $this->publishRunInfo(new RunInfo(
       $sql,
       false,
       $time,
       $channel->name,
       (string)Context::get('$_db_query_route_' . $channel->name, '')
-    ));
+    ), false);
   }
 
   /**
@@ -552,7 +566,7 @@ class DbManager
     $start = microtime(true);
     $result = $channel->execute($sql, $bindings, $getId);
     // 原生写入同样记录运行信息并触发监听器，覆盖范围与查询构建器一致
-    $this->recordNativeRunInfo($channel, $sql, $start);
+    $this->recordNativeRunInfo($channel, $sql instanceof Raw ? $sql : new Raw($sql, $bindings), $start);
     if ($result instanceof PDOStatement || $result instanceof PDOStatementProxy) {
       $count = $result->rowCount();
       $result->closeCursor();

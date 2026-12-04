@@ -43,6 +43,19 @@ final class CapacityWakeServer extends Server
   public int $deliveries = 0;
 
   /**
+   * 提供可接收任务的模拟进程
+   *
+   * 本夹具验证容量信号或传输失败，需要允许调度到达原生投递入口。
+   *
+   * @param int $worker_id 原生进程身份
+   * @return int 可接收回调的状态
+   */
+  public function getWorkerStatus(int $worker_id = -1): int
+  {
+    return SWOOLE_WORKER_IDLE;
+  }
+
+  /**
    * 模拟本机IPC发送
    *
    * @param mixed $message 通知对象
@@ -64,7 +77,11 @@ final class CapacityWakeServer extends Server
    * @param mixed $finish_callback 完成回调
    * @return int 原生任务编号
    */
-  public function task(mixed $data, int $dst_worker_id = -1, mixed $finish_callback = null): int
+  public function task(
+    mixed $data,
+    int $dst_worker_id = -1,
+    mixed $finish_callback = null,
+  ): int
   {
     return ++$this->deliveries;
   }
@@ -103,7 +120,11 @@ final class CapacityWakeManager extends TaskManager
    * @param mixed $message 通知内容
    * @return void 提示已交给生产入口
    */
-  public function signal(Server $server, int $source, mixed $message): void
+  public function signal(
+    Server $server,
+    int $source,
+    mixed $message,
+  ): void
   {
     $this->receiveCapacitySignal($server, $source, $message);
   }

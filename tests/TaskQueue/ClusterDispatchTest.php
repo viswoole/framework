@@ -139,6 +139,25 @@ final class ClusterDispatchTest extends TestCase
   }
 
   /**
+   * 领取后进程转忙时立即归还队列资格
+   *
+   * 本次未调用 IPC，另一个节点可立即领取同一任务，且不会消耗一次执行尝试。
+   *
+   * @return void 任务身份、执行计数和节点占用均正确
+   */
+  public function testWorkerBecomingBusyDuringClaimReturnsAssignment(): void
+  {
+    $id = $this->enqueue();
+    self::assertFalse($this->queue->dispatch($id, static fn (): null => null, $this->target('a')));
+    self::assertSame(0, $this->queue->assignedCount('a'));
+    self::assertSame(0, $this->queue->dispatch($id, static fn (): int => 0, $this->target('b')));
+    $lease = $this->queue->consume($this->queue->delivery($id), 'b', 2);
+    self::assertSame($id, $lease['queueId']);
+    self::assertSame(1, $lease['attempts']);
+    self::assertTrue($this->queue->ack($lease));
+  }
+
+  /**
    * 崩溃后的投递可跨节点接管
    *
    * 原领取身份过期后换节点保持逻辑 ID，旧投递信封不得执行。

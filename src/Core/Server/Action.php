@@ -20,6 +20,7 @@ use Viswoole\Core\App;
 use Viswoole\Core\Console\Output;
 use Viswoole\Core\Exception\ServerException;
 use Viswoole\Core\Server;
+use Viswoole\Core\Server\Shutdown\ServerProcessTree;
 use Viswoole\Core\Server\Shutdown\ServiceStopper;
 use Viswoole\Core\Server\Shutdown\ShutdownPolicy;
 use Viswoole\Core\Server\Shutdown\ShutdownRuntime;
@@ -83,11 +84,7 @@ class Action
       $file_content = @file_get_contents($pid_file);
       if (!empty($file_content)) {
         $pid = (int)$file_content;
-        // 判断进程是否正在运行；
-        // 修复: 仅验存活会被 PID 复用误判——容器内 PID 回收后其他进程占号，
-        // 导致 start 报「服务正在运行中」而实际服务已死。追加 cmdline 匹配
-        // 本框架入口（/proc 不可用时退回仅存活校验）
-        $status = self::isViswooleAlive($pid);
+        $status = self::isViswooleAlive($pid, $pid_file);
         // 如果没有运行则删除pid文件
         if (!$status) unlink($pid_file);
       }
@@ -125,20 +122,23 @@ class Action
   /**
    * 判断 PID 是否为存活的本框架服务进程（信号存活 + 非僵尸态 + cmdline 匹配）
    *
-   * 三重判定：kill 0 信号存活 → /proc/{pid}/cmdline 非空（空说明进程已退出
-   * 且父进程未 wait 的僵尸态，容器内父进程不 reap 时常见，kill 0 对僵尸恒真）
-   * → cmdline 匹配 viswoole 入口关键词（NUL 分隔符归一为空格，防 PID 复用
-   * 误判）；/proc 不可用（非 Linux / 权限受限）时退回仅存活校验的旧行为
+   * Linux 上优先用服务回执中的启动时刻验证 PID 归属，自定义入口也能识别。
+   * 没有回执的旧实例沿用命令行识别。
    *
-   * @param int $pid 进程ID
-   * @return bool 存活的本框架进程返回 true
+   * @param int $pid 主进程 ID
+   * @param string $pidFile 对应服务的 PID 文件
+   * @return bool 存活且身份匹配
    */
-  private static function isViswooleAlive(int $pid): bool
+  private static function isViswooleAlive(int $pid, string $pidFile): bool
   {
-    if (!Process::kill($pid, 0)) return false;
+    if ($pid <= 1 || !Process::kill($pid, 0)) return false;
     $cmdline = @file_get_contents("/proc/{$pid}/cmdline");
     if ($cmdline === false) return true;
     if ($cmdline === '') return false;
+    if (is_file($pidFile . '.shutdown.json') && ServerProcessTree::identity($pid) !== null) {
+      // 已有回执时旧启动身份不得回退到命令行匹配，以免误停复用该 PID 的进程。
+      return ShutdownRuntime::read($pidFile, $pid) !== null;
+    }
     return stripos(str_replace("\0", ' ', $cmdline), 'viswoole') !== false;
   }
 

@@ -159,7 +159,6 @@ class File extends Drive
    */
   #[Override] public function save(array $logRecords): void
   {
-    $oldestLogFile = [];
     foreach ($logRecords as $logRecord) {
       $level = $logRecord['level'];
       // 格式化日期
@@ -190,48 +189,47 @@ class File extends Drive
         );
         continue;
       }
-      // 获取日志文件夹下所有日志文件
-      $logFiles = glob("$logDir/*.log");
-      // 修复：查找已有日志文件的最大编号，避免使用 count 导致文件被删除后编号回退覆盖已有日志
-      $maxIndex = -1;
-      foreach ($logFiles as $logFile) {
-        // 文件名格式: {level}_{number}.log
-        if (preg_match('/_(\d+)\.log$/', basename($logFile), $matches)) {
-          $index = (int)$matches[1];
-          if ($index > $maxIndex) $maxIndex = $index;
-        }
-      }
-      // 当前日志文件编号（取最大编号，若无文件则从0开始）
-      $logFileCount = max($maxIndex, 0);
-      // 当前日志文件名
-      $currentLogFile = "$logDir/{$level}_{$logFileCount}.log";
-      // 如果当前日志文件不存在或超过设定的文件大小，则创建新的日志文件 +1
-      if ($maxIndex >= 0 && (!file_exists($currentLogFile) || filesize(
-            $currentLogFile
-          ) >= $this->fileSize)) {
-        $logFileCount++;
-        $currentLogFile = "$logDir/" . $level . '_' . $logFileCount . '.log';
-      }
-      // 输出日志到控制台
       LogManager::echoConsole($level, $logString);
-      // 写入日志数据
-      // 修复问题#9：file_put_contents 无并发保护，添加 LOCK_EX 标志防止并发写入交叉
-      file_put_contents($currentLogFile, $logString . PHP_EOL, FILE_APPEND | LOCK_EX);
-      // 如果当前日志文件数量超过设定的最大文件数量，则删除最早创建的一个
-      // 修复问题#11：maxFiles 限制 off-by-one，文件编号从0开始，
-      // 实际文件数量 = 编号 + 1，应使用实际文件数量与 maxFiles 比较
-      if ($logFileCount + 1 > $this->maxFiles) {
-        // 按文件创建时间排序
-        usort($logFiles, function ($a, $b) {
-          return filemtime($a) <=> filemtime($b);
-        });
-        // 如果存在日志文件，则删除最早创建的一个
-        if (!empty($logFiles)) $oldestLogFile[] = array_shift($logFiles);
-      }
+      $this->appendRecord($logDir, $level, $logString);
     }
-    // 遍历删除旧的日志文件
-    foreach ($oldestLogFile as $file) unlink($file);
-    clearstatcache();
+  }
+
+  /**
+   * 在日期和级别目录的同一把锁内写入并轮转
+   *
+   * 活动文件会换名，目录在当前日志周期内稳定。先锁目录再读取文件清单，
+   * 防止并发进程基于过时快照删除同一文件或继续写入已淘汰的编号。
+   *
+   * @param string $directory 当前级别目录
+   * @param string $level 日志级别
+   * @param string $line 已格式化的单条日志
+   * @return void 写入完成后按编号保留最新文件
+   */
+  private function appendRecord(string $directory, string $level, string $line): void
+  {
+    $lock = fopen($directory, 'r');
+    if ($lock === false) { return; }
+    try {
+      if (!flock($lock, LOCK_EX)) {
+        trigger_error("文件日志驱动无法锁定轮转目录：$directory", E_USER_WARNING);
+        return;
+      }
+      clearstatcache();
+      $files = [];
+      foreach (glob("$directory/{$level}_*.log") as $path) {
+        if (preg_match('/_(\d+)\.log$/D', basename($path), $match)) { $files[(int)$match[1]] = $path; }
+      }
+      ksort($files, SORT_NUMERIC);
+      $index = array_key_last($files) ?? 0;
+      if (isset($files[$index]) && filesize($files[$index]) >= $this->fileSize) { ++$index; }
+      $files[$index] = "$directory/{$level}_$index.log";
+      if (file_put_contents($files[$index], $line . PHP_EOL, FILE_APPEND | LOCK_EX) === false) { return; }
+      foreach (array_slice($files, 0, max(0, count($files) - max(1, $this->maxFiles))) as $expired) {
+        unlink($expired);
+      }
+    } finally {
+      fclose($lock);
+    }
   }
 
   /**

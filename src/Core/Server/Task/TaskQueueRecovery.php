@@ -73,7 +73,11 @@ trait TaskQueueRecovery
    * @param int $processed 成功交接数量
    * @return void 本机扫描位置已更新，不修改任何任务的共享到期时间
    */
-  private function advanceRecoveryCursor(array $ids, int $examined, int $processed): void
+  private function advanceRecoveryCursor(
+    array $ids,
+    int $examined,
+    int $processed,
+  ): void
   {
     if ($ids === [] || ($examined === count($ids) && count($ids) < 100)) {
       $this->recoveryOffset = 0;
@@ -87,12 +91,16 @@ trait TaskQueueRecovery
   /**
    * 投递队列任务，仅在租约与状态允许时执行
    * @param string $queueId 任务 ID
-   * @param Closure $dispatch Swoole 投递回调
+   * @param Closure $dispatch Swoole 投递回调，返回 null 表示本机暂满且尚未投递
    * @param array $target 可选节点身份、容量及可消费主题
    * @return int|false 投递结果
    * @throws \Throwable 存储操作或相关回调失败且无法在本层处理时抛出
    */
-  public function dispatch(string $queueId, Closure $dispatch, array $target = []): int|false
+  public function dispatch(
+    string $queueId,
+    Closure $dispatch,
+    array $target = [],
+  ): int|false
   {
     $before = $this->store->getQueueMetadata($queueId);
     if (!is_array($before)) {
@@ -124,6 +132,11 @@ trait TaskQueueRecovery
     } catch (\Throwable $exception) {
       $this->deliveryFailed($data, $exception->getMessage());
       throw $exception;
+    }
+    if ($result === null) {
+      // 尚未交给 IPC，只撤销本次令牌持有的预占；并发接管的新版记录不能被旧节点覆盖。
+      $this->commit($data, $before, ['leaseRequired' => true]);
+      return false;
     }
     if ($result === false) { $this->deliveryFailed($data, 'Swoole 投递失败'); }
     return $result;

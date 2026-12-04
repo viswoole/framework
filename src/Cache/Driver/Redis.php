@@ -24,6 +24,7 @@ use Override;
 use RedisException;
 use Swoole\Coroutine\System;
 use Viswoole\Cache\Contract\QueueStoreInterface;
+use Viswoole\Cache\Contract\RedisScriptExecutor;
 use Viswoole\Cache\Driver;
 use Viswoole\Cache\Driver\Redis\AtomicOperations;
 use Viswoole\Cache\Driver\Redis\QueueOperations;
@@ -46,7 +47,7 @@ use Viswoole\Core\Server\ProcessRole;
  * @see Driver
  * @see RedisPool
  */
-class Redis extends Driver implements QueueStoreInterface
+class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
 {
   use AtomicOperations;
   use QueueOperations;
@@ -130,6 +131,16 @@ class Redis extends Driver implements QueueStoreInterface
   }
 
   /**
+   * 执行单条 Redis Lua 命令
+   *
+   * @inheritDoc
+   */
+  public function eval(string $script, array $arguments, int $keyCount): mixed
+  {
+    return $this->withConnection(static fn (\Redis $redis): mixed => $redis->eval($script, $arguments, $keyCount));
+  }
+
+  /**
    * @inheritDoc
    * @throws RedisException 无法到达 Redis 服务器
    */
@@ -140,10 +151,10 @@ class Redis extends Driver implements QueueStoreInterface
   }
 
   /**
-   * 从连接池获取或复用当前协程的 Redis 连接实例
+   * 显式获取或复用当前上下文的 Redis 会话
    *
-   * 连接按协程隔离存储于协程上下文；首次借出时注册 defer 回调，
-   * 协程结束（含异常退出）自动归还连接，杜绝借出未还导致的连接滞留。
+   * 显式会话保留至 close 或协程结束，供原生事务和流水线连续使用。
+   * 普通命令经 withConnection 借用时，仅在调用期间占用新取得的连接。
    *
    * 非协程环境区分两种模式：
    * - CLI 进程（命令行脚本）：连接存入进程级上下文长期持有以复用，
@@ -162,8 +173,9 @@ class Redis extends Driver implements QueueStoreInterface
       $redis = $context[self::CONTEXT_CONNECTION_KEY];
       // 协程环境：连接生命周期 = 协程生命周期（defer 自动归还），
       // 借出时池已做过健康检测，复用前不再 ping，避免每次操作多一次 RTT
-      if (Coroutine::isCoroutine()) { return $redis; }
-      // 非协程 CLI：连接被进程级上下文长期持有（无 defer 归还），
+      if (Coroutine::isCoroutine() || $redis->getMode() !== \Redis::ATOMIC) { return $redis; }
+      // 非协程 CLI 的批处理也不能插入探活命令，否则会污染 EXEC 的回复序列。
+      // 原子模式的显式连接可能被进程级上下文长期持有（无 defer 归还），
       // 复用前必须检测存活——Redis 重启/空闲踢线后旧连接已失效，
       // 直接复用会抛 RedisException。关闭失效连接并落入下方重建流程
       if ($this->isAlive($redis)) { return $redis; }
@@ -180,9 +192,14 @@ class Redis extends Driver implements QueueStoreInterface
       $context[self::CONTEXT_CONNECTION_KEY] = $redis;
     }
     if (Coroutine::isCoroutine()) {
-      Coroutine::defer(function () use ($redis): void {
-        $this->releaseConnection($redis);
-      });
+      // 长驻协程可能执行大量短命令。每个驱动只登记一个退出回调，检查最近借出的连接是否仍归此协程持有。
+      $cleanupKey = self::CONTEXT_CONNECTION_KEY . '.cleanup.' . spl_object_id($this);
+      if (!isset($context[$cleanupKey])) {
+        Coroutine::defer(function () use ($context, $cleanupKey): void {
+          $this->releaseConnection($context[$cleanupKey]);
+        });
+      }
+      $context[$cleanupKey] = $redis;
     }
     return $redis;
   }
@@ -202,22 +219,26 @@ class Redis extends Driver implements QueueStoreInterface
   }
 
   /**
-   * 在连接上执行单条命令，短连接模式下执行完毕即时归还连接
+   * 在当前显式会话或临时借出的连接上执行命令
    *
-   * 协程模式与 CLI 复用模式下 finally 分支为一次布尔判定的空开销，
-   * 连接仍按原语义（协程隔离复用 / 进程级复用）持有。
+   * 调用前已经持有的连接可能在 MULTI、WATCH 或流水线中，由会话持有者负责归还。
+   * 首次借出的连接只服务本次命令，避免后续数据库锁等待占用 Redis 池。
    *
-   * @param callable(\Redis):mixed $fn 接收连接并执行命令的闭包
-   * @return mixed 闭包的返回值
+   * @param callable(\Redis):mixed $fn 在已借出连接上执行的命令
+   * @return mixed 命令执行结果
+   * @throws \Throwable 连接获取或命令执行失败
    */
   private function withConnection(callable $fn): mixed
   {
+    $hasSession = isset(Coroutine::getContext()[self::CONTEXT_CONNECTION_KEY]);
     $redis = $this->connect();
     try {
       return $fn($redis);
     } finally {
       if ($this->isShortConnection()) {
         $this->pool->put($redis);
+      } elseif (!$hasSession) {
+        $this->releaseConnection($redis);
       }
     }
   }

@@ -44,10 +44,14 @@ namespace Viswoole\Log\Facade {
 }
 
 namespace {
+  require dirname(__DIR__, 3) . '/vendor/autoload.php';
   require __DIR__ . '/bootstrap.php';
+  require_once __DIR__ . '/../Support/TaskDispatchTraceServer.php';
 
+  use Viswoole\Tests\TaskQueue\Support\TaskDispatchTraceServer;
   use Viswoole\Cache\CacheManager;
   use Viswoole\Cache\Contract\CacheDriverInterface;
+  use Viswoole\Core\App;
   use Viswoole\Core\Config;
   use Viswoole\Core\Facade\Server;
   use Viswoole\Core\Server\ProcessRole;
@@ -56,6 +60,24 @@ namespace {
   use Viswoole\Core\Server\Task\TaskManager;
   use Viswoole\Core\Server\Task\TaskProxy;
   use Viswoole\Core\Server\Task\TaskQueueRecoveryTimer;
+
+  /**
+   * 容量消息经正式 invoke 与容器分发，原生服务由本测试节点持有。
+   */
+  final class ClusterNodeApplication extends App
+  {
+    /**
+     * 绑定节点实际启动的服务
+     *
+     * 队列场景自行装配 TaskManager，避免加载框架示例配置中的其他提供者。
+     *
+     * @return void 事件参数可由当前节点容器解析
+     */
+    protected function initialize(): void
+    {
+      $this->bind(\Swoole\Server::class, static fn (): \Swoole\Server => Server::getServer());
+    }
+  }
 
   /**
    * 子进程按需创建 Redis 连接，禁止 fork 复用父连接
@@ -87,8 +109,9 @@ namespace {
     /**
      * 保存节点身份
      * @param string $node 当前节点名称
+     * @param int $capacity 每个任务进程的协程预算
      */
-    public function __construct(private readonly string $node) {}
+    public function __construct(private readonly string $node, private readonly int $capacity) {}
     /**
      * 获取测试配置
      * @param string|null $name 配置键
@@ -100,7 +123,7 @@ namespace {
       return match ($name) {
         'task.instance_id' => $this->node,
         'task.lease_seconds' => 2,
-        'task.concurrency_per_worker' => 1,
+        'task.concurrency_per_worker' => $this->capacity,
         'task.retry' => ['max_attempts' => 3, 'base_seconds' => 1, 'max_seconds' => 1],
         default => $default,
       };
@@ -111,12 +134,14 @@ namespace {
   $node = $spec['node'];
   $prefix = $spec['prefix'];
   $cache = new ClusterNodeCache($prefix);
-  $manager = new TaskManager($cache, new ClusterNodeConfig($node));
+  $manager = new TaskManager($cache, new ClusterNodeConfig($node, $spec['trace'] === null ? 1 : 8));
   // 协程 Task Worker 使用原生 finish 显式回传同步结果，验证本机路由而非原生自动返回差异。
   $manager->register('where', static function (TaskProxy $task) use ($node): void { $task->finish($node); });
   $manager->register('work', static function (TaskProxy $task) use ($cache, $node, $prefix): bool {
     $redis = $cache->store()->connect();
     $id = $task->queue_id;
+    $server = Server::getServer();
+    if ($server instanceof TaskDispatchTraceServer) { $server->beginTask($id); }
     $running = $redis->hIncrBy($prefix . 'running', $node, 1);
     $redis->hSet($prefix . 'max', $node, max($running, (int)$redis->hGet($prefix . 'max', $node)));
     $redis->hSet($prefix . 'started', $id, $node);
@@ -134,6 +159,7 @@ namespace {
       ], JSON_THROW_ON_ERROR));
       return true;
     } finally {
+      if ($server instanceof TaskDispatchTraceServer) { $server->record('finish', $id); }
       $redis->hIncrBy($prefix . 'running', $node, -1);
     }
   });
@@ -141,10 +167,13 @@ namespace {
   $workerStart = end($hooks['workerstart']);
   $onTask = end($hooks['task']);
   $onPipeMessage = ServerEventHook::getEventHooks()['pipemessage'];
-  $server = new Swoole\Http\Server('127.0.0.1', $spec['port'], SWOOLE_PROCESS);
-  $server->set(['worker_num' => 1, 'task_worker_num' => 1, 'task_enable_coroutine' => true,
+  $server = $spec['trace'] === null
+    ? new Swoole\Http\Server('127.0.0.1', $spec['port'], SWOOLE_PROCESS)
+    : new TaskDispatchTraceServer($spec['port'], $spec['trace']);
+  $server->set(['worker_num' => 1, 'task_worker_num' => $spec['trace'] === null ? 1 : 5, 'task_enable_coroutine' => true,
     'reload_async' => true, 'max_wait_time' => 3, 'log_file' => $spec['log']]);
   Server::$instance = $server;
+  ClusterNodeApplication::factory();
   ShutdownRuntime::prepare();
   \Viswoole\Core\Server\Worker\WorkerSupervisor::prepare($server, ['heartbeat_seconds' => 1, 'task_seconds' => 2]);
   $stop = static function (): void {
@@ -165,7 +194,11 @@ namespace {
     TaskQueueRecoveryTimer::stop();
     ShutdownRuntime::workerExited();
   });
-  $server->on('WorkerError', static function ($server, int $id, int $pid): void {
+  $server->on('WorkerError', static function (
+    $server,
+    int $id,
+    int $pid,
+  ): void {
     \Viswoole\Core\Server\Worker\WorkerActivity::failed($pid);
   });
   $server->on('Request', static function ($request, $response) use ($manager, $server, $stop, $node): void {

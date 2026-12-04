@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Viswoole\Core\Server\Shutdown;
 
 use Swoole\Atomic;
+use Viswoole\Log\Recorder;
 
 /**
  * 用户进程排空回执
@@ -49,6 +50,8 @@ final readonly class UserProcessShutdown
    */
   public function acknowledge(): void
   {
+    // 调用方随即关闭事件循环。析构中的文件 Hook 也需要循环保持可调度。
+    Recorder::drain();
     if (ShutdownRuntime::isStopping()) {
       $this->acknowledged->set(1);
     }

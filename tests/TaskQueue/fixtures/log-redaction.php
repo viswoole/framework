@@ -41,13 +41,30 @@ namespace {
   final class FailedTransport extends Swoole\Server
   {
     /**
+     * 提供可接收任务的模拟进程
+     *
+     * 本夹具验证容量信号或传输失败，需要允许调度到达原生投递入口。
+     *
+     * @param int $worker_id 原生进程身份
+     * @return int 可接收回调的状态
+     */
+    public function getWorkerStatus(int $worker_id = -1): int
+    {
+      return SWOOLE_WORKER_IDLE;
+    }
+
+    /**
      * 模拟 Swoole 返回明确的投递失败结果。
      * @param mixed $data 原始投递载荷
      * @param int $taskWorkerIndex 目标进程
      * @param callable|null $finishCallback 完成回调
      * @return int|false 固定返回 false
      */
-    public function task(mixed $data, int $taskWorkerIndex = -1, ?callable $finishCallback = null): int|false
+    public function task(
+      mixed $data,
+      int $taskWorkerIndex = -1,
+      ?callable $finishCallback = null,
+    ): int|false
     {
       return false;
     }

@@ -44,6 +44,7 @@ class ServerPidReuseTest extends TestCase
     $this->processes = [];
     $pidFile = $this->pidFile();
     if (is_file($pidFile)) @unlink($pidFile);
+    if (is_file($pidFile . '.shutdown.json')) unlink($pidFile . '.shutdown.json');
   }
 
   /**
@@ -64,6 +65,50 @@ class ServerPidReuseTest extends TestCase
     $this->processes[] = $proc;
     $status = proc_get_status($proc);
     return (int)$status['pid'];
+  }
+
+  /**
+   * 自定义入口发布真实启动回执后，关闭命令必须停掉原主进程。
+   *
+   * @return void 启动和关闭使用同一服务身份
+   */
+  public function testCloseRecognizesCustomEntrypoint(): void
+  {
+    $file = $this->pidFile();
+    $process = proc_open([PHP_BINARY, 'tests/Core/Server/fixtures/custom-entry.php', $file],
+      [1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']], $pipes, dirname(__DIR__, 3));
+    self::assertIsResource($process);
+    $this->processes[] = $process;
+    $deadline = microtime(true) + 5;
+    while (!is_file($file . '.shutdown.json') && microtime(true) < $deadline) usleep(20000);
+    self::assertFileExists($file . '.shutdown.json');
+    $pid = proc_get_status($process)['pid'];
+    self::assertSame($pid, Action::getServerPid(self::TEST_SERVER));
+    ob_start();
+    try {
+      Action::close(self::TEST_SERVER);
+    } finally {
+      ob_end_clean();
+    }
+    self::assertFalse(proc_get_status($process)['running']);
+  }
+
+  /**
+   * PID 已复用时，即使命令行包含框架名，旧实例回执也不能授权停服。
+   *
+   * @return void 复用 PID 的进程继续运行
+   */
+  public function testStaleReceiptRejectsReusedPidWithMatchingCommandLine(): void
+  {
+    $process = proc_open([PHP_BINARY, '-r', 'sleep(30);', 'viswoole'], [], $pipes);
+    self::assertIsResource($process);
+    $this->processes[] = $process;
+    $pid = proc_get_status($process)['pid'];
+    $file = $this->pidFile();
+    file_put_contents($file, (string)$pid);
+    file_put_contents($file . '.shutdown.json', json_encode(['pid' => $pid, 'identity' => 'stale'], JSON_THROW_ON_ERROR));
+    self::assertFalse(Action::getServerPid(self::TEST_SERVER));
+    self::assertTrue(proc_get_status($process)['running']);
   }
 
   /**

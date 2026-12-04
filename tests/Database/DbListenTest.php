@@ -16,6 +16,7 @@ use Viswoole\Database\Channel\PDO\DriverType;
 use Viswoole\Database\Channel\PDO\PDOChannel;
 use Viswoole\Database\DbManager;
 use Viswoole\Database\Query\RunInfo;
+use Viswoole\Database\Raw;
 use Viswoole\Log\LogManager;
 
 /**
@@ -213,7 +214,11 @@ class DbListenTest extends TestCase
   }
 
   /**
-   * 原生 Db::query/execute 也应触发监听器，覆盖范围与查询构建器一致
+   * 原生 Db::query/execute 监听结果包含实际执行的参数
+   *
+   * 字符串形式的参数独立传入，Raw 使用自身绑定，监听器必须和执行器一致。
+   *
+   * @return void 查询、写入及 Raw 的绑定和路由均已验证
    */
   public function testNativeQueryTriggersListener(): void
   {
@@ -232,14 +237,40 @@ class DbListenTest extends TestCase
       self::assertSame('default', $records[0]->channel);
       self::assertSame('read', $records[0]->route);
       self::assertStringContainsString('SELECT', $records[0]->sql->toString());
+      self::assertSame([1], $records[0]->sql->bindings);
       self::assertSame('default', $records[1]->channel);
       self::assertSame('write', $records[1]->route);
+      self::assertSame([4, 'd'], $records[1]->sql->bindings);
+      $manager->query(new Raw('SELECT * FROM users WHERE id = :id', ['id' => 2]), ['id' => 4]);
+      self::assertSame(['id' => 2], $records[2]->sql->bindings);
       // 原生查询返回值不受监听影响（初始 2 行 + 原生写入 1 行）
       $rows = $manager->query('SELECT * FROM users');
       self::assertCount(3, $rows);
     } finally {
       $this->restore($original, $originalListener);
     }
+  }
+
+  /**
+   * 原生查询的监听绑定不进入调试输出
+   *
+   * @return void 控制台保留占位符并省略绑定值
+   */
+  public function testNativeQueryDebugOutputKeepsPlaceholders(): void
+  {
+    [$manager, $original, $originalListener] = $this->makeManager(null);
+    $manager->setDebug(true);
+    $manager->setDebugInfoSaveManner(DbManager::DEBUG_SAVE_CONSOLE);
+    ob_start();
+    try {
+      $manager->query('SELECT ? AS probe', ['native-binding-marker']);
+      $output = ob_get_contents();
+    } finally {
+      ob_end_clean();
+      $this->restore($original, $originalListener);
+    }
+    self::assertStringContainsString('SELECT ? AS probe', $output);
+    self::assertStringNotContainsString('native-binding-marker', $output);
   }
 
   /**

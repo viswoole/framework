@@ -105,6 +105,47 @@ class FileTest extends TestCase
   }
 
   /**
+   * 多个独立写入进程同时轮转
+   *
+   * 通过屏障同时放行，各进程各自持有驱动，批量保存与保留数量约束均走公开入口。
+   *
+   * @return void 所有进程无告警且只保留最近三个完整记录文件
+   */
+  public function testConcurrentRotationRetainsNewestFiles(): void
+  {
+    $workers = [];
+    try {
+      for ($worker = 0; $worker < 4; ++$worker) {
+        $process = proc_open([PHP_BINARY, __DIR__ . '/fixtures/rotate.php', $this->tmpRoot, (string)$worker],
+          [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        $workers[] = [$process, $pipes];
+        self::assertSame("READY\n", fgets($pipes[1]));
+      }
+      foreach ($workers as [, $pipes]) { fwrite($pipes[0], "GO\n"); }
+      while ($workers !== []) {
+        [$process, $pipes] = array_shift($workers);
+        fclose($pipes[0]);
+        $error = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        self::assertSame(0, proc_close($process), $error);
+      }
+      $files = glob($this->tmpRoot . '/' . date('Ymd') . '/info/*.log');
+      self::assertCount(3, $files);
+      foreach ($files as $path) {
+        self::assertSame('info', json_decode(trim(file_get_contents($path)), true, flags: JSON_THROW_ON_ERROR)['level']);
+      }
+    } finally {
+      foreach ($workers as [$process, $pipes]) {
+        proc_terminate($process);
+        foreach ($pipes as $pipe) { fclose($pipe); }
+        proc_close($process);
+      }
+    }
+  }
+
+  /**
    * 测试正常场景下日志成功写入文件
    *
    * @return void

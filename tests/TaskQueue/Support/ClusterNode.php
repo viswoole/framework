@@ -43,9 +43,14 @@ final class ClusterNode
    *
    * @param string $node 节点名称
    * @param string $prefix 同组节点共享的 Redis 随机前缀
+   * @param string|null $tracePath 五进程调度回归的独享时序文件
    * @return void 节点进程已启动
    */
-  public function __construct(string $node, string $prefix)
+  public function __construct(
+    string $node,
+    string $prefix,
+    ?string $tracePath = null,
+  )
   {
     $socket = stream_socket_server('tcp://127.0.0.1:0');
     if ($socket === false) { throw new RuntimeException('无法分配节点测试端口'); }
@@ -54,7 +59,7 @@ final class ClusterNode
     $this->specPath = tempnam(sys_get_temp_dir(), 'cluster-node-');
     $this->logPath = $this->specPath . '.log';
     file_put_contents($this->specPath, json_encode(['node' => $node, 'prefix' => $prefix,
-      'port' => $this->port, 'log' => $this->logPath], JSON_THROW_ON_ERROR));
+      'port' => $this->port, 'log' => $this->logPath, 'trace' => $tracePath], JSON_THROW_ON_ERROR));
     $this->output = tmpfile();
     $previous = getenv('QUEUE_CLUSTER_NODE_SPEC');
     putenv('QUEUE_CLUSTER_NODE_SPEC=' . $this->specPath);
@@ -83,6 +88,18 @@ final class ClusterNode
     $result = curl_exec($handle);
     unset($handle);
     return is_string($result) ? json_decode($result, true, flags: JSON_THROW_ON_ERROR) : null;
+  }
+
+  /**
+   * 读取当前节点的原生日志
+   *
+   * 在节点关闭前核对 Swoole 延迟上报的调度告警。
+   *
+   * @return string 当前服务日志
+   */
+  public function log(): string
+  {
+    return file_get_contents($this->logPath);
   }
 
   /**

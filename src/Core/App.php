@@ -15,7 +15,10 @@ declare(strict_types=1);
 
 namespace Viswoole\Core;
 
+use RuntimeException;
+use Swoole\Coroutine\Channel;
 use Swoole\Table;
+use Throwable;
 use Viswoole\Cache\CacheManager;
 use Viswoole\Cache\CacheService;
 use Viswoole\Core\Service\MiddlewareService;
@@ -52,11 +55,11 @@ class App extends Container
   /**
    * 框架版本号
    */
-  public const string VERSION = '1.13.4';
+  public const string VERSION = '1.13.5';
   /**
-   * @var App 当前应用容器实例（单例）
+   * @var App|null 当前应用容器实例（单例）
    */
-  protected static self $instance;
+  protected static ?self $instance = null;
   /**
    * @var array<string,string|Closure> 接口标识映射
    */
@@ -88,7 +91,24 @@ class App extends Container
    * @var float 应用启动时间戳（含微秒精度）
    */
   private float $startRunTime;
+  /**
+   * @var int|null 执行应用启动的协程标识，null 表示启动阶段已结束
+   */
+  private ?int $bootstrapCoroutineId = null;
+  /**
+   * @var Channel|null 启动完成时关闭并广播给并发调用者的通道
+   */
+  private ?Channel $bootstrapCompletion = null;
+  /**
+   * @var Throwable|null 等待者应收到的本次启动异常
+   */
+  private ?Throwable $bootstrapFailure = null;
 
+  /**
+   * 初始化进程级应用及其服务
+   *
+   * @throws Throwable 配置、服务提供者或启动事件执行失败
+   */
   protected function __construct()
   {
     // 确保项目根路径已定义
@@ -102,9 +122,39 @@ class App extends Container
     $this->_config->column('debug', Table::TYPE_INT, 4);
     $this->_config->create();
     self::$instance = $this;
-    $this->bind(App::class, $this);
-    $this->initialize();
-    $this->event->emit(FrameworkEvent::AppInitialized);
+    $this->bootstrapCoroutineId = Coroutine::getCid();
+    try {
+      $this->bind(App::class, $this);
+      $this->initialize();
+      $this->event->emit(FrameworkEvent::AppInitialized);
+    } catch (Throwable $failure) {
+      $this->bootstrapFailure = $failure;
+      self::$instance = null;
+      throw $failure;
+    } finally {
+      $this->bootstrapCoroutineId = null;
+      // 先发布最终状态，再唤醒等待者，因为关闭通道可能立即切回其他协程。
+      $completion = $this->bootstrapCompletion;
+      $this->bootstrapCompletion = null;
+      $completion?->close();
+    }
+  }
+
+  /**
+   * 应用启动产生的依赖由进程持有，请求期间按容器的协程作用域缓存
+   *
+   * @param string $class 类名或绑定标识
+   * @param object $instance 单例实例
+   * @return void 单例已写入对应作用域
+   */
+  protected function setSingleInstance(string $class, object $instance): void
+  {
+    // 仅启动协程的解析结果归应用所有，避免把其他协程的实例写入进程池。
+    if ($this->bootstrapCoroutineId === Coroutine::getCid()) {
+      $this->instances[$class] = $instance;
+      return;
+    }
+    parent::setSingleInstance($class, $instance);
   }
 
   /**
@@ -198,12 +248,47 @@ class App extends Container
   /**
    * 获取应用容器单例，首次调用时自动创建
    *
+   * 初始化期间仅启动协程可重入，其他协程等待注册及启动事件全部执行完成。
+   *
    * @return App 应用容器实例
+   * @throws Throwable 应用启动失败或当前调用无法等待启动完成
    */
   public static function factory(): App
   {
-    if (!isset(self::$instance)) new static();
-    return self::$instance;
+    if (!isset(self::$instance)) {
+      return new static();
+    }
+    $app = self::$instance;
+    if ($app->bootstrapCoroutineId !== null) {
+      $app->awaitBootstrap();
+    }
+    return $app;
+  }
+
+  /**
+   * 等待当前应用实例完成初始化
+   *
+   * 同一启动协程中的服务提供者仍可通过 factory 获取容器。
+   *
+   * @return void 应用已就绪或调用者正执行启动
+   * @throws Throwable 启动失败或无法在非协程上下文阻塞等待
+   */
+  private function awaitBootstrap(): void
+  {
+    $caller = Coroutine::getCid();
+    if ($this->bootstrapCoroutineId === $caller) {
+      return;
+    }
+    if ($caller < 0) {
+      throw new RuntimeException('无法在协程外等待应用初始化');
+    }
+    ($this->bootstrapCompletion ??= new Channel(1))->pop();
+    if ($this->bootstrapFailure !== null) {
+      throw $this->bootstrapFailure;
+    }
+    if ($this->bootstrapCoroutineId !== null) {
+      throw new RuntimeException('等待应用初始化时被中断');
+    }
   }
 
   /**
