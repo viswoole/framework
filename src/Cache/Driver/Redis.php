@@ -56,18 +56,13 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
   use QueueQuarantine;
 
   /**
-   * 协程上下文键：当前协程持有的连接实例
-   *
-   * 驱动为全局单例，连接必须按协程隔离：并发协程共用一条连接会导致
-   * Redis 协议读写错乱（请求串包/挂死），故存协程上下文而非实例属性
+   * @var int 通道上下文序号，CLI 长驻上下文中也不会重用已销毁实例的键。
    */
-  private const string CONTEXT_CONNECTION_KEY = 'cache.redis.connection';
+  private static int $contextSequence = 0;
   /**
-   * 协程上下文键：当前协程持有的锁列表
-   *
-   * 与连接同理，锁的持有记录必须按协程隔离，否则并发协程会误释放彼此的锁
+   * @var string 当前驱动在执行上下文中的命名空间，避免跨通道复用连接或锁。
    */
-  private const string CONTEXT_LOCK_LIST_KEY = 'cache.redis.lock_list';
+  private readonly string $contextKey;
   /**
    * @var RedisPool Redis 连接池，负责协程间连接的借出与归还
    */
@@ -105,6 +100,7 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
     int $pool_max_size = 10,
     int $pool_fill_size = 0
   ) {
+    $this->contextKey = 'cache.redis.connection.' . ++self::$contextSequence;
     $this->pool = new RedisPool(
       new RedisConfig(
         host: $host,
@@ -169,8 +165,8 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
   #[Override] public function connect(): \Redis
   {
     $context = Coroutine::getContext();
-    if (isset($context[self::CONTEXT_CONNECTION_KEY])) {
-      $redis = $context[self::CONTEXT_CONNECTION_KEY];
+    if (isset($context[$this->contextKey])) {
+      $redis = $context[$this->contextKey];
       // 协程环境：连接生命周期 = 协程生命周期（defer 自动归还），
       // 借出时池已做过健康检测，复用前不再 ping，避免每次操作多一次 RTT
       if (Coroutine::isCoroutine() || $redis->getMode() !== \Redis::ATOMIC) { return $redis; }
@@ -184,16 +180,16 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
       } catch (RedisException) {
         // 连接已失效时 close 可能再抛异常，丢弃旧连接即可
       }
-      unset($context[self::CONTEXT_CONNECTION_KEY]);
+      unset($context[$this->contextKey]);
     }
     $redis = $this->pool->pop();
     // 短连接模式：连接不入上下文缓存，由 withConnection 在命令后即时归还
     if (!$this->isShortConnection()) {
-      $context[self::CONTEXT_CONNECTION_KEY] = $redis;
+      $context[$this->contextKey] = $redis;
     }
     if (Coroutine::isCoroutine()) {
       // 长驻协程可能执行大量短命令。每个驱动只登记一个退出回调，检查最近借出的连接是否仍归此协程持有。
-      $cleanupKey = self::CONTEXT_CONNECTION_KEY . '.cleanup.' . spl_object_id($this);
+      $cleanupKey = $this->contextKey . '.cleanup';
       if (!isset($context[$cleanupKey])) {
         Coroutine::defer(function () use ($context, $cleanupKey): void {
           $this->releaseConnection($context[$cleanupKey]);
@@ -230,7 +226,7 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
    */
   private function withConnection(callable $fn): mixed
   {
-    $hasSession = isset(Coroutine::getContext()[self::CONTEXT_CONNECTION_KEY]);
+    $hasSession = isset(Coroutine::getContext()[$this->contextKey]);
     $redis = $this->connect();
     try {
       return $fn($redis);
@@ -282,8 +278,8 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
   private function releaseConnection(\Redis $redis): void
   {
     $context = Coroutine::getContext();
-    if (($context[self::CONTEXT_CONNECTION_KEY] ?? null) === $redis) {
-      unset($context[self::CONTEXT_CONNECTION_KEY]);
+    if (($context[$this->contextKey] ?? null) === $redis) {
+      unset($context[$this->contextKey]);
       $this->pool->put($redis);
     }
   }
@@ -295,7 +291,7 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
    */
   private function getLockList(): array
   {
-    return Coroutine::getContext()[self::CONTEXT_LOCK_LIST_KEY] ?? [];
+    return Coroutine::getContext()[$this->contextKey . '.locks'] ?? [];
   }
 
   /**
@@ -306,7 +302,7 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
    */
   private function addLock(string $lockId, array $lockInfo): void
   {
-    Coroutine::getContext()[self::CONTEXT_LOCK_LIST_KEY][$lockId] = $lockInfo;
+    Coroutine::getContext()[$this->contextKey . '.locks'][$lockId] = $lockInfo;
   }
 
   /**
@@ -317,8 +313,10 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
   private function removeLock(string $lockId): void
   {
     $context = Coroutine::getContext();
-    if (isset($context[self::CONTEXT_LOCK_LIST_KEY][$lockId])) {
-      unset($context[self::CONTEXT_LOCK_LIST_KEY][$lockId]);
+    $lockKey = $this->contextKey . '.locks';
+    if (isset($context[$lockKey][$lockId])) {
+      unset($context[$lockKey][$lockId]);
+      if ($context[$lockKey] === []) { unset($context[$lockKey]); }
     }
   }
 
@@ -501,7 +499,7 @@ class Redis extends Driver implements QueueStoreInterface, RedisScriptExecutor
         }
       }
     }
-    $redis = Coroutine::getContext()[self::CONTEXT_CONNECTION_KEY] ?? null;
+    $redis = Coroutine::getContext()[$this->contextKey] ?? null;
     if ($redis instanceof \Redis) {
       $this->releaseConnection($redis);
     }

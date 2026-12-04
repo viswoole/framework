@@ -55,7 +55,7 @@ class App extends Container
   /**
    * 框架版本号
    */
-  public const string VERSION = '1.13.6';
+  public const string VERSION = '1.13.7';
   /**
    * @var App|null 当前应用容器实例（单例）
    */

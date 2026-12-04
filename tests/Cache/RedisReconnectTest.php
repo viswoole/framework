@@ -16,6 +16,7 @@ declare(strict_types=1);
 namespace Viswoole\Tests\Cache;
 
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use Viswoole\Cache\Driver\Redis;
 use Viswoole\Core\Coroutine;
 
@@ -29,8 +30,6 @@ use Viswoole\Core\Coroutine;
  */
 class RedisReconnectTest extends TestCase
 {
-  /** @var string Redis 驱动在协程上下文中缓存连接的键名（源码私有常量的镜像） */
-  private const string CONTEXT_CONNECTION_KEY = 'cache.redis.connection';
   /** @var Redis|null 当前测试使用的缓存驱动实例 */
   private ?Redis $cache = null;
 
@@ -50,17 +49,7 @@ class RedisReconnectTest extends TestCase
    */
   protected function tearDown(): void
   {
-    // 清理进程级上下文中缓存的连接，避免污染同进程后续测试的复用路径
-    $context = Coroutine::getContext();
-    $redis = $context[self::CONTEXT_CONNECTION_KEY] ?? null;
-    if ($redis instanceof \Redis) {
-      unset($context[self::CONTEXT_CONNECTION_KEY]);
-      try {
-        $redis->close();
-      } catch (\RedisException) {
-        // 已断开的连接关闭时会抛异常，直接丢弃即可
-      }
-    }
+    $this->cache?->close();
     $this->cache = null;
   }
 
@@ -98,9 +87,9 @@ class RedisReconnectTest extends TestCase
         return true;
       }
     );
-    // 塞入进程级上下文（框架 Coroutine 封装的 mock_context，与驱动读取一致），
-    // 模拟上一轮操作遗留的失效连接
-    Coroutine::getContext()[self::CONTEXT_CONNECTION_KEY] = $dead;
+    // 仅替换本驱动的上下文连接，其他驱动的测试会话不会被覆盖。
+    $contextKey = new ReflectionProperty(Redis::class, 'contextKey')->getValue($this->cache);
+    Coroutine::getContext()[$contextKey] = $dead;
 
     $reconnected = $this->cache->connect();
 
